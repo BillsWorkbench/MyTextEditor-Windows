@@ -13,10 +13,10 @@ EXE = Path(__file__).resolve().parent / "target/release/mytexteditor-native.exe"
 FIELDS = "paint_us open_us bytes end_styled first_style working_set private_bytes focus".split()
 
 
-def measure(path):
+def measure(path, profile):
     args = [EXE, "--bench"] + ([path] if path else [])
     start = time.perf_counter_ns()
-    result = subprocess.run(args, capture_output=True, timeout=30, env={**os.environ, "MTE_CHECK_PALETTE":"1"})
+    result = subprocess.run(args, capture_output=True, timeout=30, env={**os.environ, "MTE_CHECK_PALETTE":"1", "LOCALAPPDATA": str(profile)})
     total = (time.perf_counter_ns() - start) // 1000
     if result.returncode:
         raise RuntimeError((result.returncode, result.stderr.decode(errors="replace")))
@@ -47,7 +47,7 @@ def main():
             name = path.name if path else "empty"
             rows = []
             for i in range(args.runs):
-                r = measure(path)
+                r = measure(path, base / "Profile")
                 writer.writerow(dict(file=name, run=i+1, **r))
                 if path in cases and path:
                     if r["colors"] != 3 or int(r["bytes"]) != path.stat().st_size or r["first_style"] != "5" or int(r["end_styled"]) <= 0:

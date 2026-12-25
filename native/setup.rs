@@ -14,11 +14,6 @@ const FILES: &[(&str, &[u8])] = &[
         include_bytes!("target/release/mytexteditor-native.exe"),
     ),
     (
-        "Scintilla.dll",
-        include_bytes!("target/release/Scintilla.dll"),
-    ),
-    ("Lexilla.dll", include_bytes!("target/release/Lexilla.dll")),
-    (
         "scintilla-license.txt",
         include_bytes!("scintilla-license.txt"),
     ),

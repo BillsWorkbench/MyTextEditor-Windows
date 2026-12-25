@@ -15,23 +15,12 @@ try {
             throw "Unexpected $name. Run dependencies.ps1 first."
         }
     }
-    cargo build --release --locked
-    if ($LASTEXITCODE) { throw 'Build failed' }
-    $meta = cargo metadata --locked --format-version 1 | ConvertFrom-Json
-    if ($LASTEXITCODE) { throw 'Cannot read package metadata' }
+    $env:MTE_VERSION = & "$PSScriptRoot\notices.ps1"
     $dist = Join-Path $PSScriptRoot 'target\dist'
-    New-Item -ItemType Directory -Path $dist -Force | Out-Null
-    $notice = foreach ($pkg in $meta.packages) {
-        if ($pkg.id -eq $meta.resolve.root) {
-            $env:MTE_VERSION = $pkg.version
-            continue
-        }
-        "$($pkg.name) $($pkg.version) ($($pkg.license))"
-        $licenses = Get-ChildItem -LiteralPath (Split-Path $pkg.manifest_path) -File -Filter 'LICENSE*'
-        if (!$licenses) { throw "Missing notices for $($pkg.name)" }
-        foreach ($license in $licenses) { [IO.File]::ReadAllText($license.FullName) }
-    }
-    $notice | Set-Content -LiteralPath "$dist\THIRD-PARTY.txt" -Encoding utf8
+    cargo build --release --locked
+    if ($LASTEXITCODE) { throw 'Standalone build failed' }
+    $app = "$dist\MyTextEditor-$env:MTE_VERSION-x64.exe"
+    Copy-Item -LiteralPath 'target\release\mytexteditor-native.exe' -Destination $app -Force
     $setup = "$dist\MyTextEditor-Setup-x64.exe"
     $flags = @()
     if ($env:RUSTFLAGS) { $flags = $env:RUSTFLAGS.Split(' ',[StringSplitOptions]::RemoveEmptyEntries) }
@@ -41,8 +30,6 @@ try {
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $payload = @{
         'MyTextEditor.exe'='target\release\mytexteditor-native.exe'
-        'Scintilla.dll'='target\release\Scintilla.dll'
-        'Lexilla.dll'='target\release\Lexilla.dll'
         'THIRD-PARTY.txt'='target\dist\THIRD-PARTY.txt'
         'README.md'='README.md'
         'scintilla-license.txt'='scintilla-license.txt'
@@ -57,7 +44,7 @@ try {
         }
     } finally { $zip.Dispose() }
     Move-Item -LiteralPath $tempZip -Destination $portable -Force
-    Get-FileHash -LiteralPath $portable,$setup
+    Get-FileHash -LiteralPath $app,$portable,$setup
 } finally {
     $env:MTE_VERSION = $previousVersion
     Pop-Location

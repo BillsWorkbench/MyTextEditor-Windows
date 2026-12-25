@@ -1,10 +1,12 @@
-# MyTextEditor for Windows · Rust 0.4.0
+# MyTextEditor for Windows · Rust 0.4.1
 
 A native x64 Windows editor built with Rust, Win32, Scintilla and Lexilla. This branch contains the first four phases of the Rust editor. The WinUI 3 project remains available in the repository root.
 
 ## Try it
 
-Extract the entire portable ZIP and run **MyTextEditor.exe**. Keep both DLLs next to the executable. Alternatively run **MyTextEditor-Setup-x64.exe** to add a Start menu shortcut and enable release updates. Both editions use the same local settings. Close earlier builds before trying 0.4.0. Subsequent launches of the same executable forward files and folders to the existing window. Drop files on it or use Ctrl+O to add tabs.
+Download and run **MyTextEditor-0.4.1-x64.exe**. You can move or rename this standalone file. It includes Scintilla, Lexilla and their license notices. On startup the editor verifies the runtime files under %LOCALAPPDATA%\BillsWorkbench\MyTextEditor\runtime\0.4.1 and restores missing or damaged copies from the executable. This works offline. Nothing needs to be installed beside the EXE.
+
+The optional ZIP includes the same executable under the name MyTextEditor.exe, this guide and separate license notices. Alternatively run **MyTextEditor-Setup-x64.exe** to add a Start menu shortcut and enable release updates. Both editions use the same local settings. Close earlier builds before trying 0.4.1. Subsequent launches of the same executable forward files and folders to the existing window. Drop files on it or use Ctrl+O to add tabs.
 
 Double-click a word to see all its case-sensitive whole-word matches in gold. The strip beside the scrollbar maps them across the document. Blue marks your current selection. Click a marker to jump there, or click again to cycle through matches sharing a marker. Click in the text to clear highlights. A single-line selection of up to 4,096 UTF-8 bytes also works.
 
@@ -73,7 +75,7 @@ Folding follows the language lexer. Plain text has no folding gutter. Enter keep
 
 **Explorer** is optional. Put the editor in its intended location first. Enable Settings → Open with MyTextEditor in File Explorer and confirm. Right-click a file or directory and look under Show more options on Windows 11. This adds per-user commands only. Your default apps stay unchanged. Disable the setting before moving or deleting the editor. If you change executable locations, enable it again from the new build.
 
-### Windows 0.4.0 test checklist
+### Windows 0.4.1 test checklist
 
 Use disposable copies of a Python file, a Markdown file and a second file in a nested folder. There is no need to execute the code.
 
@@ -82,7 +84,7 @@ Use disposable copies of a Python file, a Markdown file and a second file in a n
 3. In Python, put the caret after a function header ending in a colon and press Enter. Duplicate the new line. Check paired and unmatched brackets. Collapse a function, then use Ctrl+G to jump inside it.
 4. Try Ctrl+F and Ctrl+H. Search the folder with Ctrl+Shift+F. Preview a replacement with Ctrl+Shift+H. Open files should be excluded from bulk writes. Confirm backups next to any changed copies. Check Markdown preview with Ctrl+Shift+V in each theme.
 5. Edit a clean, active file in another editor and save there. Accept the reload. Repeat with local unsaved text and decline the reload. Use Save As to keep both copies.
-6. Leave a draft open, exit the entire editor and choose No to keep drafts. Reopen 0.4.0 and check the draft, tab order, pin, caret, expanded folders and window size. Closing an individual tab with No discards that draft.
+6. Leave a draft open, exit the entire editor and choose No to keep drafts. Reopen 0.4.1 and check the draft, tab order, pin, caret, expanded folders and window size. Closing an individual tab with No discards that draft.
 7. With a disposable network copy, save and continue typing. Check the file contents and dirty indicator. If the share is unavailable, keep the local draft and try Save As to a local path.
 8. Optionally enable the Explorer command, open a file and then a folder from Explorer, confirm the existing window receives both, and toggle the command off to remove it.
 
@@ -101,7 +103,7 @@ cargo test --release --locked
 .\target\release\mytexteditor-native.exe
 ~~~
 
-The dependency script verifies the SciTE 5.7.0 archive before extracting Scintilla and Lexilla locally. To supply an existing archive, use the -Archive parameter. The tests load these DLLs from target/release. Optional startup and syntax checks use Python 3 and `python benchmark.py --runs 5`. The checked-in baseline CSV records the original prototype.
+The dependency script verifies the SciTE 5.7.0 archive before extracting Scintilla and Lexilla locally. To supply an existing archive, use the -Archive parameter. All builds embed the editor DLLs and license notices. Run the dependency script again after cargo clean. Optional startup and syntax checks use Python 3 and `python benchmark.py --runs 5`. The checked-in baseline CSV records the original prototype.
 
 ### Packaging
 
@@ -111,6 +113,6 @@ The dependency script verifies the SciTE 5.7.0 archive before extracting Scintil
 if ($LASTEXITCODE) { throw 'Installer verification failed' }
 ~~~
 
-The script produces the installer and MyTextEditor-Rust-x64.zip under target/dist. It includes third-party license notices. Verification extracts into a temporary directory, compares the payload and exercises shortcut creation and replacement there. The installer uses Windows PowerShell and WScript.Shell to create the shortcut.
+The script refreshes license notices and produces MyTextEditor-0.4.1-x64.exe, the installer and MyTextEditor-Rust-x64.zip under target/dist. Run python test_standalone.py with Python 3.11 or newer to check the exact distributed file in a fresh profile and verify cached DLL repair. It includes third-party license notices. Verification extracts into a temporary directory, compares the payload and exercises shortcut creation and replacement there. The installer uses Windows PowerShell and WScript.Shell to create the shortcut.
 
 For a release, increment the version in Cargo.toml, refresh Cargo.lock, test and package. The updater expects a newer vX.Y.Z stable release in BillsWorkbench/MyTextEditor-Windows with an asset named MyTextEditor-Setup-x64.exe and its GitHub SHA-256 digest. Pushing this branch does not publish a release. The build script produces unsigned binaries. The digest verifies the downloaded bytes against GitHub metadata and does not establish publisher identity.

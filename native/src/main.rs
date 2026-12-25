@@ -1,4 +1,5 @@
 #![windows_subsystem = "windows"]
+mod bundle;
 mod chrome;
 mod code;
 mod commands;

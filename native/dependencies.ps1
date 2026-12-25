@@ -21,3 +21,4 @@ try {
     }
 } finally { $zip.Dispose() }
 Copy-Item -Path '*-license.txt' -Destination $dest
+& "$PSScriptRoot\notices.ps1" | Out-Null

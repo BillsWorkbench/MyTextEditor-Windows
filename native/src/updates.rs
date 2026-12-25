@@ -143,9 +143,17 @@ fn fetch() -> Res<String> {
     ))
 }
 pub fn check(w: HWND, manual: bool) {
-    let installed = std::env::current_exe()
-        .ok()
-        .is_some_and(|p| p.with_file_name("installed.txt").is_file());
+    let installed = std::env::current_exe().ok().is_some_and(|p| {
+        // A portable copy in Downloads must not inherit an unrelated marker.
+        std::env::var_os("LOCALAPPDATA").is_some_and(|base| {
+            let install = PathBuf::from(base)
+                .join(r"Programs\MyTextEditor")
+                .join(VERSION);
+            p == install.join("MyTextEditor.exe")
+                && std::fs::read_to_string(install.join("installed.txt"))
+                    .is_ok_and(|s| s == VERSION)
+        })
+    });
     if !installed {
         if manual {
             dialog(

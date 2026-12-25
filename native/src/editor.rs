@@ -1,5 +1,6 @@
 use super::wide;
 use crate::messages::*;
+use std::sync::OnceLock;
 use std::{
     ffi::{CString, c_void},
     ptr::null_mut,
@@ -8,6 +9,32 @@ use windows_sys::Win32::{Foundation::HWND, System::LibraryLoader::*, UI::Windows
 
 // Both DLLs stay loaded for the life of the process, including all lexer destructors.
 type CreateLexer = unsafe extern "system" fn(*const u8) -> *mut c_void;
+fn load_libraries() -> Result<CreateLexer, String> {
+    let runtime = crate::bundle::prepare()?;
+    let dir = &runtime.dir;
+    let mut lex = null_mut();
+    for name in ["Scintilla.dll", "Lexilla.dll"] {
+        let path = dir.join(name);
+        lex = unsafe {
+            LoadLibraryExW(
+                wide(&path).as_ptr(),
+                null_mut(),
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        };
+        if lex.is_null() {
+            let error = std::io::Error::last_os_error();
+            return Err(format!(
+                "Could not load {name}.\n{}\n\n{error}",
+                path.display()
+            ));
+        }
+    }
+    let addr = unsafe { GetProcAddress(lex, c"CreateLexer".as_ptr().cast()) }
+        .ok_or("Missing Lexilla export")?;
+    Ok(unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, CreateLexer>(addr) })
+}
+
 #[derive(Clone, Copy)]
 pub struct Editor {
     pub hwnd: HWND,
@@ -15,32 +42,11 @@ pub struct Editor {
 }
 impl Editor {
     pub unsafe fn new(parent: HWND) -> Result<Self, String> {
-        #[cfg(test)]
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/release");
-        #[cfg(not(test))]
-        let dir = std::env::current_exe()
-            .map_err(|e| e.to_string())?
-            .parent()
-            .unwrap()
-            .to_owned();
-        let mut lex = null_mut();
-        for name in ["Scintilla.dll", "Lexilla.dll"] {
-            lex = unsafe {
-                LoadLibraryExW(
-                    wide(dir.join(name).as_os_str()).as_ptr(),
-                    null_mut(),
-                    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
-                )
-            };
-            if lex.is_null() {
-                return Err(format!("Could not load {name}. Run dependencies.ps1."));
-            }
-        }
-        let addr = unsafe { GetProcAddress(lex, c"CreateLexer".as_ptr().cast()) }
-            .ok_or("Missing Lexilla export")?;
-        let create_lexer = unsafe {
-            std::mem::transmute::<unsafe extern "system" fn() -> isize, CreateLexer>(addr)
-        };
+        static LIBRARIES: OnceLock<Result<CreateLexer, String>> = OnceLock::new();
+        let create_lexer = *LIBRARIES
+            .get_or_init(load_libraries)
+            .as_ref()
+            .map_err(Clone::clone)?;
         let hwnd = unsafe {
             CreateWindowExW(
                 0,
