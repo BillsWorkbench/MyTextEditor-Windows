@@ -121,21 +121,40 @@ fn fetch() -> Res<String> {
         &format!("https://api.github.com/repos/{REPO}/releases/latest"),
         1024 * 1024,
     )?;
-    let Some((tag, url, hash)) = release(&feed)? else {
+    apply_feed(&feed, &files::runtime_dir(), download, |path| {
+        std::process::Command::new(path)
+            .arg("--update")
+            .status()
+            .map(|s| s.success())
+            .map_err(|e| e.to_string())
+    })
+}
+fn apply_feed(
+    feed: &[u8],
+    dir: &Path,
+    download: impl FnOnce(&str, usize) -> Res<Vec<u8>>,
+    launch: impl FnOnce(&Path) -> Res<bool>,
+) -> Res<String> {
+    let Some((tag, url, hash)) = release(feed)? else {
         return Ok("MyTextEditor is up to date.".into());
     };
     let bytes = download(&url, 64 * 1024 * 1024)?;
     if files::digest(&bytes) != hash {
         return Err("Release digest mismatch. Update cancelled.".into());
     }
-    let path = files::runtime_dir().join(format!("setup-{tag}.exe"));
-    files::atomic(&path, &bytes, None, None)?;
-    let result = std::process::Command::new(&path)
-        .arg("--update")
-        .status()
-        .map_err(|e| e.to_string());
-    let _ = std::fs::remove_file(path);
-    if !result?.success() {
+    let path = dir.join(format!(
+        "setup-{tag}-{}-{}.exe",
+        std::process::id(),
+        files::now()
+    ));
+    files::atomic(&path, &bytes, Some(""), None)?;
+    // Keep the verified file handle open until the installer exits. This is
+    // the same write/delete exclusion used when loading bundled libraries.
+    let result = bundle::verified(&path, &bytes)
+        .map_err(|e| e.to_string())
+        .and_then(|_guard| launch(&path));
+    let _ = std::fs::remove_file(&path);
+    if !result? {
         return Err("Update installation failed. Your current version is unchanged.".into());
     }
     Ok(format!(
@@ -190,4 +209,47 @@ fn update_selection() {
     assert!(release(v.to_string().as_bytes()).unwrap().is_none());
     assert!(version("v2.10.0") > version("v2.9.9"));
     assert!(version("../path").is_none());
+}
+
+#[test]
+fn release_staging_checks_source_hash_and_cleanup() {
+    let dir =
+        std::env::temp_dir().join(format!("mte-feed-{}-{}", std::process::id(), files::now()));
+    std::fs::create_dir(&dir).unwrap();
+    let bytes = b"fixture only";
+    let url = format!("https://github.com/{REPO}/releases/download/v99.0.0/{ASSET}");
+    let mut feed = serde_json::json!({"tag_name":"v99.0.0","draft":false,"prerelease":false,
+        "assets":[{"name":ASSET,"browser_download_url":url,"digest":format!("sha256:{}",files::digest(bytes))}]});
+    let data = feed.to_string();
+    for success in [true, false] {
+        let res = apply_feed(
+            data.as_bytes(),
+            &dir,
+            |source, _| {
+                assert_eq!(source, url);
+                Ok(bytes.to_vec())
+            },
+            |path| {
+                assert_eq!(std::fs::read(path).unwrap(), bytes);
+                assert!(std::fs::write(path, b"changed").is_err());
+                Ok(success)
+            },
+        );
+        assert_eq!(res.is_ok(), success);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    }
+    assert!(
+        apply_feed(
+            data.as_bytes(),
+            &dir,
+            |_, _| Ok(b"mismatch".to_vec()),
+            |_| panic!("unexpected install")
+        )
+        .is_err()
+    );
+    feed["assets"][0]["browser_download_url"] = "https://example.invalid/file".into();
+    assert!(release(feed.to_string().as_bytes()).is_err());
+    feed["tag_name"] = VERSION.into();
+    assert!(release(feed.to_string().as_bytes()).unwrap().is_none());
+    std::fs::remove_dir(dir).unwrap();
 }

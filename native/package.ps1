@@ -17,15 +17,23 @@ try {
     }
     $env:MTE_VERSION = & "$PSScriptRoot\notices.ps1"
     $dist = Join-Path $PSScriptRoot 'target\dist'
-    cargo build --release --locked
+    python .\resources.py
+    if ($LASTEXITCODE) { throw 'Creating Windows resources requires Python 3.11 or newer' }
+    $setupRes = Join-Path $PSScriptRoot 'target\setup.res'
+    $appRes = Join-Path $PSScriptRoot 'target\editor.res'
+    cargo rustc --release --locked -- -C "link-arg=$appRes"
     if ($LASTEXITCODE) { throw 'Standalone build failed' }
     $app = "$dist\MyTextEditor-$env:MTE_VERSION-x64.exe"
     Copy-Item -LiteralPath 'target\release\mytexteditor-native.exe' -Destination $app -Force
     $setup = "$dist\MyTextEditor-Setup-x64.exe"
     $flags = @()
     if ($env:RUSTFLAGS) { $flags = $env:RUSTFLAGS.Split(' ',[StringSplitOptions]::RemoveEmptyEntries) }
-    rustc @flags --edition 2024 -C opt-level=s -C strip=symbols -C panic=abort setup.rs -o $setup
+    rustc @flags --edition 2024 -C opt-level=s -C strip=symbols -C panic=abort -C "link-arg=$setupRes" setup.rs -o $setup
     if ($LASTEXITCODE) { throw 'Installer build failed' }
+    foreach ($binary in $app,$setup) {
+        $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($binary)
+        if ($info.ProductVersion -ne $env:MTE_VERSION -or $info.FileVersion -ne $env:MTE_VERSION) { throw "Incorrect version resource in $binary" }
+    }
     $portable = "$dist\MyTextEditor-Rust-x64.zip"
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $payload = @{

@@ -76,16 +76,20 @@ pub fn decode(data: &[u8]) -> Res<(String, &'static str)> {
             ),
         },
     };
+    validate_text(&text)?;
+    if id == 6 && encode(&text, FORMATS[id])? != data {
+        return Err(invalid.into());
+    }
+    Ok((text, FORMATS[id]))
+}
+fn validate_text(text: &str) -> Res<()> {
     if text
         .bytes()
         .any(|c| c < b' ' && !matches!(c, b'\t' | b'\r' | b'\n' | b'\x0c'))
     {
         return Err("Binary data or unsupported control characters".into());
     }
-    if id == 6 && encode(&text, FORMATS[id])? != data {
-        return Err(invalid.into());
-    }
-    Ok((text, FORMATS[id]))
+    Ok(())
 }
 pub fn encode(text: &str, encoding: &str) -> Res<Vec<u8>> {
     Ok(match encoding {
@@ -121,10 +125,28 @@ pub fn encode(text: &str, encoding: &str) -> Res<Vec<u8>> {
         _ => return Err("Unknown encoding".into()),
     })
 }
+// Adopt the read buffer for ordinary UTF-8 files instead of copying it.
+pub fn decode_owned(bytes: Vec<u8>) -> Res<(String, &'static str)> {
+    if bytes.starts_with(b"\xef\xbb\xbf")
+        || bytes.starts_with(&[0, 0, 254, 255])
+        || bytes.starts_with(&[255, 254])
+        || bytes.starts_with(&[254, 255])
+    {
+        return decode(&bytes);
+    }
+    match String::from_utf8(bytes) {
+        Ok(text) => {
+            validate_text(&text)?;
+            Ok((text, UTF8))
+        }
+        Err(e) => decode(e.as_bytes()),
+    }
+}
 pub fn read(path: &Path) -> Res<(String, &'static str, String)> {
     let bytes = fs::read(path).map_err(|e| format!("{}\n{e}", path.display()))?;
-    let (text, enc) = decode(&bytes)?;
-    Ok((text, enc, digest(&bytes)))
+    let hash = digest(&bytes);
+    let (text, enc) = decode_owned(bytes)?;
+    Ok((text, enc, hash))
 }
 pub fn remote(p: &Path) -> bool {
     use std::path::{Component, Prefix};
@@ -160,10 +182,39 @@ pub fn same(a: &Path, b: &Path) -> bool {
     };
     a == b || key(a) == key(b)
 }
+// Only cache identities for opening tabs. Save/replace still rechecks disk paths.
+pub fn identity(p: &Path) -> String {
+    if !remote(p) {
+        if let Ok(actual) = fs::canonicalize(p) {
+            return key(&actual);
+        }
+    }
+    key(p)
+}
 pub fn key(p: &Path) -> String {
     p.to_string_lossy().to_lowercase()
 }
 pub fn atomic(path: &Path, bytes: &[u8], expected: Option<&str>, backup: Option<&Path>) -> Res<()> {
+    publish(path, expected, backup, false, |out| {
+        out.write_all(bytes).map_err(|e| e.to_string())
+    })
+}
+// A session can contain many large drafts. Serialize directly into the staged
+// file, and rotate the recovery copy only after the new data is durable.
+pub fn checkpoint(
+    path: &Path,
+    previous: &Path,
+    write: impl FnOnce(&mut fs::File) -> Res<()>,
+) -> Res<()> {
+    publish(path, None, Some(previous), true, write)
+}
+fn publish(
+    path: &Path,
+    expected: Option<&str>,
+    backup: Option<&Path>,
+    rotate: bool,
+    write: impl FnOnce(&mut fs::File) -> Res<()>,
+) -> Res<()> {
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
     let tmp = path.with_file_name(format!(
         ".mte-{}-{}-{}.tmp",
@@ -177,9 +228,8 @@ pub fn atomic(path: &Path, bytes: &[u8], expected: Option<&str>, backup: Option<
         .open(&tmp)
         .map_err(|e| e.to_string())?;
     let result = (|| -> Res<()> {
-        out.write_all(bytes)
-            .and_then(|_| out.sync_all())
-            .map_err(|e| e.to_string())?;
+        write(&mut out)?;
+        out.sync_all().map_err(|e| e.to_string())?;
         drop(out);
         let exists = path.try_exists().map_err(|e| e.to_string())?;
         if exists {
@@ -199,8 +249,13 @@ pub fn atomic(path: &Path, bytes: &[u8], expected: Option<&str>, backup: Option<
                 );
             }
         }
-        if backup.is_some_and(|p| p.exists()) {
-            return Err("The backup already exists.".into());
+        if let Some(old) = backup.filter(|p| p.exists()) {
+            if !rotate {
+                return Err("The backup already exists.".into());
+            }
+            if exists {
+                fs::remove_file(old).map_err(|e| e.to_string())?;
+            }
         }
         let old = backup.map(wide);
         let ok = unsafe {
@@ -291,4 +346,23 @@ mod tests {
         fs::remove_file(bak).unwrap();
         fs::remove_dir(dir).unwrap();
     }
+}
+
+#[test]
+fn interrupted_recovery_never_consumes_last_checkpoint() {
+    let dir = std::env::temp_dir().join(format!("mte-checkpoint-{}-{}", std::process::id(), now()));
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("session.json");
+    let previous = dir.join("session.previous.json");
+    fs::write(&path, b"latest").unwrap();
+    fs::write(&previous, b"prior").unwrap();
+    let fail = checkpoint(&path, &previous, |f| {
+        f.write_all(b"partial").unwrap();
+        Err("simulated interruption".into())
+    });
+    assert!(fail.is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"latest");
+    assert_eq!(fs::read(&previous).unwrap(), b"prior");
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+    fs::remove_dir_all(dir).unwrap();
 }

@@ -1,5 +1,5 @@
 use super::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 pub fn px(w: HWND, n: i32) -> i32 {
     unsafe { (n * GetDpiForWindow(w) as i32 + 48) / 96 }
@@ -70,6 +70,7 @@ pub struct Controls {
     bold: HFONT,
     modified: HFONT,
     dirty_paths: HashSet<String>,
+    rows: HashMap<String, usize>,
     icons: HFONT,
     pub zones: Vec<(RECT, usize)>,
     hover: Option<usize>,
@@ -99,12 +100,16 @@ pub fn list_items(w: HWND, items: impl Iterator<Item = String>) {
     unsafe {
         SendMessageW(w, WM_SETREDRAW, 0, 0);
         SendMessageW(w, LB_RESETCONTENT, 0, 0);
+        let n = items.size_hint().0;
+        if n > 128 {
+            SendMessageW(w, LB_INITSTORAGE, n, (n * 96) as isize);
+        }
         let mut extent = 0;
         for s in items {
             extent = extent.max(s.chars().count().min(500) as usize * 9);
             SendMessageW(w, LB_ADDSTRING, 0, wide(&s).as_ptr() as isize);
         }
-        SendMessageW(w, LB_SETHORIZONTALEXTENT, extent, 0);
+        SendMessageW(w, LB_SETHORIZONTALEXTENT, px(w, extent as i32) as usize, 0);
         SendMessageW(w, WM_SETREDRAW, 1, 0);
         InvalidateRect(w, null(), 1);
     }
@@ -228,6 +233,7 @@ impl Controls {
                 bold,
                 modified: font(w, "Segoe UI", 14, 700),
                 dirty_paths: HashSet::new(),
+                rows: HashMap::new(),
                 icons,
                 zones: vec![],
                 hover: None,
@@ -242,6 +248,11 @@ impl Controls {
     }
     pub fn folder_items(&mut self, labels: Vec<String>, entries: &[PathBuf], tabs: &[Tab]) {
         self.dirty_paths.clear();
+        self.rows = entries
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (files::key(p), i))
+            .collect();
         list_items(self.list, labels.into_iter());
         self.sync_modified(entries, tabs);
     }
@@ -258,10 +269,9 @@ impl Controls {
             return;
         }
         // Keep selection and scroll position intact. Never re-read the directory on edits.
-        for (index, path) in entries.iter().enumerate() {
-            let key = files::key(path);
-            let modified = dirty.contains(&key);
-            if modified != self.dirty_paths.contains(&key) {
+        for key in dirty.symmetric_difference(&self.dirty_paths) {
+            let modified = dirty.contains(key);
+            if let Some(&index) = self.rows.get(key) {
                 unsafe {
                     SendMessageW(
                         self.list,
@@ -283,6 +293,38 @@ impl Controls {
             }
         }
         self.dirty_paths = dirty;
+    }
+    pub fn rescale(&mut self, w: HWND) {
+        // Swap fonts only after the native list and its owner-drawn items
+        // have stopped referring to the old handles.
+        let old = [self.regular, self.bold, self.modified, self.icons];
+        self.regular = font(w, "Segoe UI", 14, 400);
+        self.bold = font(w, "Segoe UI", 14, 600);
+        self.modified = font(w, "Segoe UI", 14, 700);
+        self.icons = font(w, "Segoe MDL2 Assets", 16, 400);
+        unsafe {
+            for h in [
+                self.list,
+                self.results,
+                self.line,
+                self.find,
+                self.repl,
+                self.name,
+            ] {
+                SendMessageW(h, WM_SETFONT, self.regular as usize, 0);
+                InvalidateRect(h, null(), 1);
+            }
+            SendMessageW(self.list, LB_SETITEMHEIGHT, 0, px(w, 20) as isize);
+            SendMessageW(self.results, LB_SETITEMHEIGHT, 0, px(w, 20) as isize);
+            for key in &self.dirty_paths {
+                if let Some(&row) = self.rows.get(key) {
+                    SendMessageW(self.list, LB_SETITEMDATA, row, self.modified as isize);
+                }
+            }
+            for f in old {
+                DeleteObject(f);
+            }
+        }
     }
     pub fn theme(&mut self, w: HWND) {
         unsafe {
@@ -482,7 +524,7 @@ impl App {
         unsafe {
             InvalidateRect(self.w, null(), 0);
         }
-        occurrences::schedule(self.w, self.resizing.is_none());
+        occurrences::schedule(self.w, false);
     }
 
     pub fn paint(&mut self, dc: HDC) {
@@ -933,7 +975,13 @@ impl App {
                     SCOPE => "Switch between file and folder search",
                     PREV => "Previous match   Shift+F3",
                     NEXT => "Next match   F3",
-                    HIDE => "Close search   Esc",
+                    HIDE => "Close this bar   Esc",
+                    SCAN if self.mode == 4 => "Preview replacements before changing files",
+                    SCAN => "Search the folder   Enter",
+                    REPLACE => "Replace the selected match   Enter",
+                    ALL => "Replace all in this file   Ctrl+Z to undo",
+                    APPLY => "Review changes and confirm before writing files",
+                    GO => "Go to line   Enter",
                     CLEARRESULTS => "Close results",
                     NAME_CANCEL => "Cancel   Esc",
                     NAME_OK => "Confirm   Enter",
@@ -962,6 +1010,8 @@ impl App {
             "File unavailable. Retry with Ctrl+Shift+R".into()
         } else if tab.disk.pending.is_some() {
             "Opening network path...".into()
+        } else if self.notice.starts_with("Recovery failed") {
+            self.notice.clone()
         } else if let Some(hint) = hint {
             hint
         } else if self.naming.is_some() {

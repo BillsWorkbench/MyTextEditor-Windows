@@ -38,7 +38,7 @@ pub struct Runtime {
     _verified: Vec<fs::File>,
 }
 
-fn verified(path: &Path, data: &[u8]) -> std::io::Result<fs::File> {
+pub(crate) fn verified(path: &Path, data: &[u8]) -> std::io::Result<fs::File> {
     let mut f = fs::OpenOptions::new()
         .read(true)
         .share_mode(FILE_SHARE_READ)
@@ -46,10 +46,12 @@ fn verified(path: &Path, data: &[u8]) -> std::io::Result<fs::File> {
     if f.metadata()?.len() != data.len() as u64 {
         return Err(std::io::Error::other("Unexpected file size"));
     }
-    let mut buf = vec![0; data.len()];
-    f.read_exact(&mut buf)?;
-    if buf != data {
-        return Err(std::io::Error::other("File verification failed"));
+    let mut buf = vec![0; 128 * 1024];
+    for chunk in data.chunks(buf.len()) {
+        f.read_exact(&mut buf[..chunk.len()])?;
+        if &buf[..chunk.len()] != chunk {
+            return Err(std::io::Error::other("File verification failed"));
+        }
     }
     Ok(f)
 }

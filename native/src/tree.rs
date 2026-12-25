@@ -309,6 +309,7 @@ impl App {
                 for t in &mut self.tabs {
                     if let Some(path) = t.path.as_ref().and_then(|p| remap(p, &from, &to)) {
                         t.lang = language::language(&path);
+                        t.identity = Some(files::identity(&path));
                         t.path = Some(path);
                         t.disk = Default::default();
                         t.apply(&self.store.prefs)?;

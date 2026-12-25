@@ -60,6 +60,7 @@ const EDITED: u32 = WM_APP + 3;
 const SAVE_DRAFT: usize = 301;
 const RENDER: usize = 302;
 const POLL: usize = 303;
+const RETRY_EDIT: usize = 304;
 thread_local! {
     static APP:RefCell<Option<App>>=const{RefCell::new(None)};
     static DARK:Cell<bool>=const{Cell::new(false)};
@@ -307,6 +308,23 @@ impl App {
                 mem.PrivateUsage,
                 GetFocus() == ed.hwnd
             );
+            if std::env::var_os("MTE_SCROLL_CHECK").is_some() {
+                let rows = ed.query(SCI_GETLINECOUNT);
+                let before = Instant::now();
+                for offset in [0.25, 0.5, 0.75, 1.0, 0.0] {
+                    let line = ((rows - 1) as f64 * offset) as usize;
+                    let position = ed.send(SCI_POSITIONFROMLINE, line, 0);
+                    ed.send(SCI_GOTOPOS, position as usize, 0);
+                    UpdateWindow(ed.hwnd);
+                    if ed.line() != line
+                        || (line != 0 && rows > 100 && ed.query(SCI_GETFIRSTVISIBLELINE) == 0)
+                    {
+                        eprintln!("Scroll failed for line {line}");
+                        std::process::exit(2);
+                    }
+                }
+                println!("scroll_us={}", before.elapsed().as_micros());
+            }
             if std::env::var_os("MTE_CHECK_PALETTE").is_some() {
                 let [k, c, n] = render_check::palette(ed);
                 eprintln!("{k},{c},{n}");
@@ -339,7 +357,15 @@ impl App {
                         r.bottom - r.top,
                         SWP_NOZORDER | SWP_NOACTIVATE,
                     );
+                    self.ui.rescale(w);
+                    for t in &self.tabs {
+                        t.ed.resize_margin();
+                        if !matches!(t.lang, "Text" | "INI") {
+                            t.ed.send(SCI_SETMARGINWIDTHN, 2, px(w, 16) as isize);
+                        }
+                    }
                     self.layout();
+                    self.snapshot_later();
                 }
                 WM_SETFOCUS => {
                     SetFocus(ed.hwnd);
@@ -453,6 +479,10 @@ impl App {
                         }
                     }
                 }
+                WM_TIMER if wp == RETRY_EDIT => {
+                    KillTimer(w, wp);
+                    PostMessageW(w, EDITED, 0, 0);
+                }
                 EDITED => {
                     self.notice.clear();
                     self.preview_later();
@@ -504,7 +534,9 @@ impl App {
                     self.measure();
                     DestroyWindow(w);
                 }
-                WM_QUERYENDSESSION => return Ok(Some(self.persist().is_ok() as isize)),
+                WM_QUERYENDSESSION => {
+                    return Ok(Some((!self.writing() && self.persist().is_ok()) as isize));
+                }
                 WM_CLOSE => {
                     if self.bench || self.exit()? {
                         self.stop_search();
@@ -556,8 +588,8 @@ unsafe extern "system" fn window(w: HWND, msg: u32, wp: usize, lp: isize) -> isi
             match (*(lp as *const NMHDR)).code {
                 SCN_MODIFIED => {
                     occurrences::schedule(w, true);
-                    if !CHANGED.replace(true) {
-                        PostMessageW(w, EDITED, 0, 0);
+                    if !CHANGED.replace(true) && PostMessageW(w, EDITED, 0, 0) == 0 {
+                        CHANGED.set(false);
                     }
                     return 0;
                 }
@@ -578,6 +610,11 @@ unsafe extern "system" fn window(w: HWND, msg: u32, wp: usize, lp: isize) -> isi
         }
         let r = APP.with(|app| {
             let Ok(mut slot) = app.try_borrow_mut() else {
+                // A modal dialog may drain EDITED before its command returns.
+                // A timer retries after the modal loop exits without a busy repost.
+                if msg == EDITED {
+                    SetTimer(w, RETRY_EDIT, 150, None);
+                }
                 return Ok(None);
             };
             let Some(app) = slot.as_mut() else {
@@ -613,6 +650,16 @@ fn main() {
         }
     }
 }
+fn app_icon(instance: HINSTANCE) -> HICON {
+    unsafe {
+        let icon = LoadIconW(instance, 1 as *const u16);
+        if icon.is_null() {
+            LoadIconW(null_mut(), IDI_APPLICATION)
+        } else {
+            icon
+        }
+    }
+}
 unsafe fn run(start: Instant, bench: bool, paths: Vec<PathBuf>) -> Res<()> {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -638,18 +685,18 @@ unsafe fn run(start: Instant, bench: bool, paths: Vec<PathBuf>) -> Res<()> {
         wc.hInstance = instance;
         wc.lpfnWndProc = Some(window);
         wc.hCursor = LoadCursorW(null_mut(), IDC_ARROW);
-        wc.hIcon = LoadIconW(null_mut(), IDI_APPLICATION);
+        wc.hIcon = app_icon(instance);
         if RegisterClassW(&wc) == 0 {
             return Err("Window registration failed".into());
         }
-        let (width, height, show) = navigation::window_size(&store.initial["window"]);
+        let (x, y, width, height, show) = navigation::window_size(&store.initial["window"]);
         let w = CreateWindowExW(
             0,
             class.as_ptr(),
             wide("MyTextEditor").as_ptr(),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
+            x,
+            y,
             width,
             height,
             null_mut(),
@@ -671,6 +718,7 @@ unsafe fn run(start: Instant, bench: bool, paths: Vec<PathBuf>) -> Res<()> {
                 }
             }
         }
+        let expected_tabs = paths.len().max(1);
         for path in paths {
             if let Err(e) = app.open(&path, !bench) {
                 if bench {
@@ -681,6 +729,13 @@ unsafe fn run(start: Instant, bench: bool, paths: Vec<PathBuf>) -> Res<()> {
         }
         if app.tabs.is_empty() {
             app.blank()?;
+        }
+        if bench && std::env::var_os("MTE_CHECK_TABS").is_some() && app.tabs.len() != expected_tabs
+        {
+            return Err(format!(
+                "Expected {expected_tabs} tabs, opened {}",
+                app.tabs.len()
+            ));
         }
         let ed = app.ed();
         if app.store.prefs.updates && !bench {

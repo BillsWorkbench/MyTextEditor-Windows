@@ -29,6 +29,7 @@ pub const SCI_SETSEL: u32 = 2160;
 pub const SCI_SETSELBACK: u32 = 2068;
 pub const SCI_SETTABWIDTH: u32 = 2036;
 pub const SCI_SETTARGETRANGE: u32 = 2686;
+#[cfg(test)]
 pub const SCI_SETTEXT: u32 = 2181;
 pub const SCI_SETUNDOCOLLECTION: u32 = 2012;
 pub const SCI_SETUSETABS: u32 = 2124;
@@ -153,3 +154,7 @@ pub const SCI_MARGINSETSTYLE: u32 = 2532;
 pub const SCI_MARKERADD: u32 = 2043;
 #[cfg(test)]
 pub const SCI_MARKERGET: u32 = 2046;
+
+pub const SCI_CLEARALL: u32 = 2004;
+pub const SCI_APPENDTEXT: u32 = 2282;
+pub const SCI_SETLAYOUTCACHE: u32 = 2272;

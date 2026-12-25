@@ -89,16 +89,29 @@ impl App {
         let root = std::path::absolute(path).map_err(|e| e.to_string())?;
         let changed = self.folder.as_ref() != Some(&root);
         let background = files::remote(&root);
-        let expanded = if changed {
+        let state = if changed {
             HashSet::new()
         } else {
             self.tree.expanded.clone()
         };
+        // Small local folders usually finish within one frame. Slow or
+        // remote listings hand off to the existing nonblocking polling path.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let scan = root.clone();
+
+        std::thread::spawn(move || {
+            let _ = tx.send(listing(&scan, &state));
+        });
         let ready = if background {
             None
         } else {
-            Some(listing(&root, &expanded)?)
+            match rx.recv_timeout(std::time::Duration::from_millis(16)) {
+                Ok(out) => Some(out?),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+                Err(_) => return Err("Folder scan interrupted.".into()),
+            }
         };
+        self.tree.loading = None;
         if changed {
             self.stop_search();
             self.tree = Tree::default();
@@ -110,13 +123,9 @@ impl App {
         if let Some(out) = ready {
             self.show_listing(out);
         } else {
-            let (tx, rx) = std::sync::mpsc::channel();
             self.tree.loading = Some(rx);
-            self.notice = "Reading network folder...".into();
+            self.notice = "Reading folder...".into();
             self.layout();
-            std::thread::spawn(move || {
-                let _ = tx.send(listing(&root, &expanded));
-            });
         }
         Ok(())
     }
@@ -260,22 +269,64 @@ pub fn geometry(w: HWND) -> serde_json::Value {
             return serde_json::Value::Null;
         }
         let r = wp.rcNormalPosition;
-        serde_json::json!({"width":r.right-r.left,"height":r.bottom-r.top,"max":wp.showCmd==SW_SHOWMAXIMIZED as u32 || (IsIconic(w)!=0 && wp.flags & WPF_RESTORETOMAXIMIZED!=0)})
+        let mut mi: MONITORINFO = zeroed();
+        mi.cbSize = size_of::<MONITORINFO>() as u32;
+        GetMonitorInfoW(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST), &mut mi);
+        // WINDOWPLACEMENT uses workspace coordinates, CreateWindow uses screen coordinates.
+        serde_json::json!({"x":r.left+mi.rcWork.left-mi.rcMonitor.left,"y":r.top+mi.rcWork.top-mi.rcMonitor.top,
+            "dpi":GetDpiForWindow(w),"width":r.right-r.left,"height":r.bottom-r.top,"max":wp.showCmd==SW_SHOWMAXIMIZED as u32 || (IsIconic(w)!=0 && wp.flags & WPF_RESTORETOMAXIMIZED!=0)})
     }
 }
-pub fn window_size(v: &serde_json::Value) -> (i32, i32, i32) {
+
+fn fit(v: &serde_json::Value, area: RECT, dpi: i64) -> (i32, i32, i32, i32) {
+    let old = v["dpi"].as_i64().unwrap_or(dpi).clamp(48, 960);
+    let dimension = |key: &str, default: i64, min: i64, limit: i32| {
+        let value = v[key]
+            .as_i64()
+            .map(|v| v.clamp(1, 100_000) * dpi / old)
+            .unwrap_or(default * dpi / 96);
+        value.max(min * dpi / 96).min(limit.max(1) as i64) as i32
+    };
+    let width = dimension("width", 1100, 566, area.right - area.left);
+    let height = dimension("height", 730, 345, area.bottom - area.top);
+    let coord = |key: &str, start: i32, end: i32| {
+        v[key]
+            .as_i64()
+            .map(|n| n.clamp(start as i64, end.max(start) as i64) as i32)
+            .unwrap_or(CW_USEDEFAULT)
+    };
+    (
+        coord("x", area.left, area.right - width),
+        coord("y", area.top, area.bottom - height),
+        width,
+        height,
+    )
+}
+pub fn window_size(v: &serde_json::Value) -> (i32, i32, i32, i32, i32) {
     unsafe {
-        let mut area: RECT = zeroed();
-        SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut area as *mut RECT).cast(), 0);
-        let size = |key: &str, default: i64, min: i64, limit: i32| {
-            v[key]
-                .as_i64()
-                .unwrap_or(default)
-                .clamp(min, limit.max(min as i32) as i64) as i32
-        };
+        let point = |key: &str| v[key].as_i64().unwrap_or(0).clamp(-100000, 100000) as i32;
+        let monitor = MonitorFromPoint(
+            POINT {
+                x: point("x"),
+                y: point("y"),
+            },
+            MONITOR_DEFAULTTONEAREST,
+        );
+        let mut mi: MONITORINFO = zeroed();
+        mi.cbSize = size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(monitor, &mut mi) == 0 {
+            SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut mi.rcWork as *mut RECT).cast(), 0);
+        }
+        let (mut dx, mut dy) = (96, 96);
+        if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) != 0 {
+            dx = GetDpiForSystem();
+        }
+        let (x, y, w, h) = fit(v, mi.rcWork, dx.clamp(48, 960) as i64);
         (
-            size("width", 1100, 566, area.right - area.left),
-            size("height", 730, 345, area.bottom - area.top),
+            x,
+            y,
+            w,
+            h,
             if v["max"].as_bool() == Some(true) {
                 SW_SHOWMAXIMIZED
             } else {
@@ -283,4 +334,25 @@ pub fn window_size(v: &serde_json::Value) -> (i32, i32, i32) {
             },
         )
     }
+}
+#[test]
+fn monitor_scaling_and_missing_screen() {
+    let saved = serde_json::json!({"x":-1830,"y":120,"width":800,"height":500,"dpi":96});
+    let left = RECT {
+        left: -1920,
+        top: 0,
+        right: 0,
+        bottom: 1040,
+    };
+    assert_eq!(fit(&saved, left, 144), (-1830, 120, 1200, 750));
+    let small = RECT {
+        left: 0,
+        top: 48,
+        right: 1280,
+        bottom: 720,
+    };
+    assert_eq!(fit(&saved, small, 192), (0, 48, 1280, 672));
+    let invalid =
+        serde_json::json!({"x":i64::MAX,"y":i64::MIN,"dpi":0,"width":-1,"height":i64::MAX});
+    assert_eq!(fit(&invalid, small, 96), (714, 48, 566, 672));
 }

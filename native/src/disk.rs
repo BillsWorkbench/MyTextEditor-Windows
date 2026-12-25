@@ -58,11 +58,15 @@ pub struct Disk {
     pub saving: Option<Receiver<Res<String>>>,
     pub pending: Option<View>,
     pub offline: bool,
-    stamp: Option<Stamp>,
+    pub stamp: Option<Stamp>,
     seen: Option<String>,
     job: Option<Receiver<Res<Read>>>,
     last: Option<Instant>,
     manual: bool,
+}
+pub fn stamp(path: &Path) -> Option<Stamp> {
+    let meta = fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()?))
 }
 fn read(path: &Path, previous: Option<Stamp>) -> Res<Read> {
     let meta = fs::metadata(path).map_err(|e| format!("{}\n{e}", path.display()))?;
@@ -246,6 +250,10 @@ impl App {
                 }
                 Ok(Read::Directory) => {
                     tab.disk.offline = true;
+                    tab.disk.stamp = None;
+                    if !was_offline {
+                        self.snapshot_later();
+                    }
                 }
                 Ok(Read::Unchanged) => {
                     if manual {

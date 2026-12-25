@@ -1,6 +1,6 @@
 # MyTextEditor for Windows
 
-> **Rust branch** | [MyTextEditor 0.5.0 for Windows x64](native/README.md) adds resizable panes, folder management, file comparison, regex search and replacement, and Quick Notes. See the guide for build instructions and shortcuts.
+> **Rust branch** | [MyTextEditor 0.6.0 for Windows x64](native/README.md) improves large-file loading, tab startup, recovery, display scaling and Windows package verification. See the guide for build instructions and shortcuts.
 
 ## Original WinUI project
 

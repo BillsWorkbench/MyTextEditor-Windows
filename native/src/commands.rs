@@ -573,17 +573,43 @@ impl App {
                     ZOOMOUT => p.zoom = (p.zoom - 1).max(-5),
                     _ => p.zoom = 0,
                 }
-                DARK.set(p.dark);
-                self.ui.theme(self.w);
-                for t in &self.tabs {
-                    t.apply(p)?;
+                // Pure display changes must not recreate every lexer or
+                // reparse a large preview when the user presses Ctrl++.
+                if id == THEME {
+                    DARK.set(p.dark);
+                    self.ui.theme(self.w);
+                    for t in &self.tabs {
+                        t.apply(p)?;
+                    }
+                    if let Some(ed) = self.preview {
+                        preview::setup(ed, dark());
+                    }
+                    self.preview_later();
+                    self.layout();
+                } else {
+                    for t in &self.tabs {
+                        match id {
+                            ZOOMIN..=ZOOMRESET => {
+                                t.ed.send(SCI_SETZOOM, p.zoom as usize, 0);
+                                t.ed.resize_margin();
+                            }
+                            CURRENT => {
+                                t.ed.send(SCI_SETCARETLINEVISIBLE, p.current as usize, 0);
+                            }
+                            SPACES => {
+                                t.ed.send(SCI_SETVIEWWS, p.spaces as usize, 0);
+                            }
+                            INDENT => {
+                                t.ed.send(SCI_SETTABWIDTH, p.indent, 0);
+                            }
+                            TABS => {
+                                t.ed.send(SCI_SETUSETABS, p.tabs as usize, 0);
+                            }
+                            _ => {}
+                        }
+                    }
                 }
-                if let Some(ed) = self.preview {
-                    preview::setup(ed, dark());
-                }
-                self.preview_later();
-                self.layout();
-                self.persist()?;
+                self.snapshot_later();
             }
             CHECK => updates::check(self.w, true),
             ABOUT => {

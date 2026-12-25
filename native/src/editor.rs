@@ -92,6 +92,7 @@ impl Editor {
         ed.send(SCI_SETUSETABS, 0, 0);
         // Style the viewport during paint. Never force a full-document colourise.
         ed.send(SCI_SETIDLESTYLING, 0, 0);
+        ed.send(SCI_SETLAYOUTCACHE, 2, 0); // Reuse just the visible page while scrolling.
         ed.resize_margin();
         Ok(ed)
     }

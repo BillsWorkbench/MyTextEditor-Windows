@@ -646,3 +646,193 @@ fn phase5_quick_note_pane_sizes_and_regex() {
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
+
+#[test]
+fn phase6_offline_recovery_and_reconnect() {
+    use std::{fs, time::Duration};
+    let root = std::env::temp_dir().join(format!(
+        "mte-disconnect-{}-{}",
+        std::process::id(),
+        files::now()
+    ));
+    let share = root.join("share");
+    let detached = root.join("offline");
+    fs::create_dir_all(&share).unwrap();
+    let path = share.join("plan.txt");
+    fs::write(&path, "before\r\n").unwrap();
+    let mut a = test_app(&root);
+    a.store.prefs.restore = false;
+    a.open(&path, true).unwrap();
+    fs::rename(&share, &detached).unwrap();
+    for _ in 0..250 {
+        a.poll_disk().unwrap();
+        if a.active().disk.offline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(8));
+    }
+    assert!(a.active().disk.offline);
+    a.persist().unwrap();
+    let data: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join("session.json")).unwrap()).unwrap();
+    assert_eq!(data["documents"][0]["draft"], "before\r\n");
+    a.ed().replace(0, 6, "local draft");
+    assert!(a.save(false).is_err());
+    assert_eq!(a.ed().text().unwrap(), "local draft\r\n");
+    assert!(a.active().dirty());
+    unsafe {
+        DestroyWindow(a.w);
+    }
+    drop(a);
+    let mut b = test_app(&root);
+    b.restore();
+    assert_eq!(b.ed().text().unwrap(), "local draft\r\n");
+    assert!(b.active().dirty());
+    fs::rename(&detached, &share).unwrap();
+    fs::write(&path, "other author").unwrap();
+    assert!(b.save(false).is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "other author");
+    assert_eq!(b.ed().text().unwrap(), "local draft\r\n");
+    fs::write(&path, "before\r\n").unwrap();
+    b.queue_save().unwrap();
+    for _ in 0..250 {
+        b.poll_disk().unwrap();
+        if !b.writing() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(8));
+    }
+    assert!(!b.writing() && !b.active().dirty());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "local draft\r\n");
+    unsafe {
+        DestroyWindow(b.w);
+    }
+    drop(b);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn phase6_draft_survives_process_exit() {
+    use std::fs;
+    const KEY: &str = "MTE_CHECKPOINT_CHILD_DIR";
+    if let Some(dir) = std::env::var_os(KEY) {
+        let mut a = test_app(Path::new(&dir));
+        a.blank().unwrap();
+        a.ed().replace(0, 0, "quick draft\nwith a second line");
+        a.persist().unwrap();
+        // No WM_CLOSE, graceful exit or Rust destructors.
+        std::process::exit(75);
+    }
+    let dir =
+        std::env::temp_dir().join(format!("mte-exit-{}-{}", std::process::id(), files::now()));
+    fs::create_dir(&dir).unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "smoke::phase6_draft_survives_process_exit"])
+        .env(KEY, &dir)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(75));
+    let mut b = test_app(&dir);
+    b.restore();
+    assert_eq!(b.ed().text().unwrap(), "quick draft\nwith a second line");
+    assert!(b.active().dirty());
+    unsafe {
+        DestroyWindow(b.w);
+    }
+    drop(b);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn phase6_encoding_and_eol_matrix() {
+    use std::fs;
+    let dir = std::env::temp_dir().join(format!("mte-enc-{}-{}", std::process::id(), files::now()));
+    fs::create_dir(&dir).unwrap();
+    let mut app = test_app(&dir);
+    for (i, encoding) in files::FORMATS.iter().enumerate() {
+        for (j, eol) in ["\r\n", "\r", "\n"].iter().enumerate() {
+            let file = dir.join(format!("enc{i}-{j}.txt"));
+            let s = format!("caf\u{e9}{eol}line{eol}");
+            fs::write(&file, files::encode(&s, encoding).unwrap()).unwrap();
+            app.open(&file, true).unwrap();
+            assert_eq!(app.active().encoding, *encoding);
+            assert_eq!(app.ed().query(SCI_GETEOLMODE), j as isize);
+            app.ed().replace(0, 0, "modified ");
+            app.save(false).unwrap();
+            assert_eq!(
+                fs::read(&file).unwrap(),
+                files::encode(&format!("modified {s}"), encoding).unwrap()
+            );
+        }
+    }
+    unsafe {
+        DestroyWindow(app.w);
+    }
+    drop(app);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn phase6_large_folder_search_and_theme() {
+    use std::fs;
+    let dir =
+        std::env::temp_dir().join(format!("mte-list-{}-{}", std::process::id(), files::now()));
+    let folder = dir.join("fixtures");
+    fs::create_dir_all(&folder).unwrap();
+    for i in 0..1200 {
+        fs::write(folder.join(format!("f{i:04}.txt")), "needle in a file\n").unwrap();
+    }
+    let mut app = test_app(&dir);
+    app.blank().unwrap();
+    let started = Instant::now();
+    app.browse(folder.clone()).unwrap();
+    let returned = started.elapsed();
+    while app.tree.loading.is_some() && started.elapsed().as_secs() < 20 {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        app.poll_tree();
+    }
+    assert_eq!(app.entries.len(), 1200);
+    let listed = started.elapsed();
+    let q = search::Query {
+        find: "needle".into(),
+        replace: String::new(),
+        case: false,
+        word: true,
+        regex: false,
+        preview_changes: false,
+    };
+    let results =
+        search::folder(folder.clone(), q, Default::default(), Default::default()).unwrap();
+    assert_eq!(results.rows.len(), 1200);
+    assert!(results.apply(&[]).is_err());
+    eprintln!(
+        "1200 files: browse returned {returned:?}, listed {listed:?}, search {:?}",
+        started.elapsed() - listed
+    );
+    app.open(&folder.join("f0600.txt"), true).unwrap();
+    app.ed().replace(0, 0, "changed ");
+    for _ in 0..2 {
+        app.command(THEME).unwrap();
+        app.ui.rescale(app.w);
+        unsafe {
+            let face = SendMessageW(app.ui.list, LB_GETITEMDATA, 600, 0);
+            assert_ne!(face, 0);
+            let mut f: LOGFONTW = zeroed();
+            assert_ne!(
+                GetObjectW(
+                    face as HFONT,
+                    size_of::<LOGFONTW>() as i32,
+                    (&mut f as *mut LOGFONTW).cast()
+                ),
+                0
+            );
+            assert_eq!(f.lfWeight, 700);
+        }
+        assert_eq!(app.ed().text().unwrap(), "changed needle in a file\n");
+    }
+    unsafe {
+        DestroyWindow(app.w);
+    }
+    drop(app);
+    fs::remove_dir_all(dir).unwrap();
+}

@@ -179,7 +179,17 @@ pub fn folder(root: PathBuf, q: Query, open: HashSet<String>, cancel: Cancel) ->
                 out.skipped += 1;
                 continue;
             }
-            let Ok((text, _, hash)) = files::read(&p) else {
+            let Ok(bytes) = std::fs::read(&p) else {
+                out.skipped += 1;
+                continue;
+            };
+            // Searching doesn't need a content hash. Keep it for writes only.
+            let hash = if out.query.preview_changes {
+                files::digest(&bytes)
+            } else {
+                String::new()
+            };
+            let Ok((text, _)) = files::decode_owned(bytes) else {
                 out.skipped += 1;
                 continue;
             };
@@ -248,6 +258,9 @@ pub fn folder(root: PathBuf, q: Query, open: HashSet<String>, cancel: Cancel) ->
 }
 impl Results {
     pub fn apply(&self, open: &[PathBuf]) -> Res<String> {
+        if !self.query.preview_changes {
+            return Err("Preview the replacements before applying them.".into());
+        }
         if self.truncated || self.plan.len() > 500 {
             return Err("Narrow the search before replacing.".into());
         }
@@ -298,7 +311,7 @@ fn folder_replace_protects_open_and_changed_files() {
         case: false,
         word: true,
         regex: false,
-        preview_changes: false,
+        preview_changes: true,
     };
     let r = folder(
         dir.clone(),

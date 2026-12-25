@@ -182,7 +182,9 @@ impl Editor {
         self.send(SCI_REPLACETARGET, repl.len(), repl.as_ptr() as isize);
     }
     pub fn initial_text(self, text: &str) -> Res<()> {
-        let data = CString::new(text).map_err(|_| "Unsupported NUL byte")?;
+        if text.as_bytes().contains(&0) {
+            return Err("Unsupported NUL byte".into());
+        }
         let eol = match text.as_bytes().iter().position(|&b| b == 10 || b == 13) {
             Some(i) if text.as_bytes()[i] == 10 => 2,
             Some(i) if text.as_bytes().get(i + 1) != Some(&10) => 1,
@@ -190,7 +192,8 @@ impl Editor {
         };
         self.send(SCI_SETEOLMODE, eol, 0);
         self.send(SCI_SETUNDOCOLLECTION, 0, 0);
-        self.send(SCI_SETTEXT, 0, data.as_ptr() as isize);
+        self.query(SCI_CLEARALL);
+        self.send(SCI_APPENDTEXT, text.len(), text.as_ptr() as isize);
         self.send(SCI_SETUNDOCOLLECTION, 1, 0);
         self.query(SCI_EMPTYUNDOBUFFER);
         self.query(SCI_SETSAVEPOINT);

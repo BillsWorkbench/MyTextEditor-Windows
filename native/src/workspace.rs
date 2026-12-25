@@ -5,6 +5,7 @@ use std::{fs, path::PathBuf};
 pub struct Tab {
     pub ed: Editor,
     pub path: Option<PathBuf>,
+    pub identity: Option<String>,
     pub encoding: String,
     pub hash: String,
     pub forced: bool,
@@ -101,12 +102,14 @@ pub struct Store {
     pub dir: PathBuf,
     pub prefs: Prefs,
     pub initial: Value,
+    recovery_notice: Option<String>,
     _lock: Option<fs::File>,
 }
 impl Store {
     pub fn new(dir: PathBuf, temporary: bool) -> Res<Self> {
         let mut data = Value::Null;
         let mut lock = None;
+        let mut recovery_notice = None;
         if !temporary {
             fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
             let file = fs::OpenOptions::new()
@@ -124,11 +127,30 @@ impl Store {
                 }
                 let raw = fs::read(&candidate).map_err(|e| e.to_string())?;
                 match serde_json::from_slice::<Value>(&raw) {
-                    Ok(v) if v["documents"].is_array() && v["prefs"].is_object() => {
+                    Ok(v)
+                        if v["documents"].as_array().is_some_and(|rows| {
+                            rows.iter().all(|row| {
+                                row.is_object()
+                                    && (row["draft"].is_null()
+                                        || row["draft"].as_str().is_some_and(|s| !s.contains('\0')))
+                                    && (row["path"].is_null()
+                                        || row["path"].as_str().is_some_and(|s| {
+                                            !s.contains('\0') && Path::new(s).is_absolute()
+                                        }))
+                            })
+                        }) && v["prefs"].is_object() =>
+                    {
+                        if candidate.ends_with("session.previous.json") {
+                            recovery_notice = Some(
+                                "Recovered the previous session. Check recent edits before saving."
+                                    .into(),
+                            );
+                        }
                         data = v;
                         break;
                     }
                     _ => {
+                        recovery_notice=Some("Could not restore a session. Damaged checkpoints were kept in the recovery folder.".into());
                         let damaged =
                             format!("damaged-{}-{}", files::now(), files::name(&candidate));
                         fs::rename(candidate, dir.join(damaged)).map_err(|e| e.to_string())?;
@@ -141,6 +163,7 @@ impl Store {
             dir,
             prefs,
             initial: data,
+            recovery_notice,
             _lock: lock,
         })
     }
@@ -148,43 +171,48 @@ impl Store {
         if self._lock.is_none() {
             return Ok(());
         }
-        let tabs = &app.tabs;
-        let active = app.index;
-        let mut list = Vec::new();
-        let mut stored_index = 0;
-        for (i, tab) in tabs.iter().enumerate() {
-            let dirty = tab.dirty();
-            if !self.prefs.restore && !dirty && !tab.pinned {
-                continue;
-            }
-            if i <= active {
-                stored_index = list.len();
-            }
-            let view = tab
-                .disk
-                .pending
-                .unwrap_or_else(|| disk::View::current(tab.ed));
-            let draft = if dirty || (tab.disk.offline && tab.disk.pending.is_none()) {
-                Some(tab.ed.text()?)
-            } else {
-                None
-            };
-            list.push(json!({"path":tab.path,"encoding":tab.encoding,"hash":tab.hash,"draft":draft,"eol":tab.ed.query(SCI_GETEOLMODE),
-                "pinned":tab.pinned,"note":tab.note,"x":view.x,
-                "pos":view.pos,"line":view.top,"preview":tab.preview}));
-        }
-        let data = json!({"prefs":self.prefs.json(),"documents":list,"active":stored_index,"window":navigation::geometry(app.w),"side":app.side,"expanded":self.prefs.restore.then_some(&app.tree.expanded),"folder":app.folder.as_ref().filter(|_|self.prefs.restore)});
-        let encoded = serde_json::to_vec(&data).map_err(|e| e.to_string())?;
+        use std::io::{BufWriter, Write};
         let path = self.dir.join("session.json");
         let previous = self.dir.join("session.previous.json");
-        if path.is_file() {
-            if previous.exists() {
-                fs::remove_file(&previous).map_err(|e| e.to_string())?;
+        files::checkpoint(&path, &previous, |stage| {
+            let mut out = BufWriter::with_capacity(64 * 1024, stage);
+            let mut count = 0;
+            let mut stored_index = 0;
+            out.write_all(b"{\"documents\":[")
+                .map_err(|e| e.to_string())?;
+            for (i, tab) in app.tabs.iter().enumerate() {
+                let draft = tab.dirty() || (tab.disk.offline && tab.disk.pending.is_none());
+                if !self.prefs.restore && !draft && !tab.pinned {
+                    continue;
+                }
+                if i <= app.index {
+                    stored_index = count;
+                }
+                if count > 0 {
+                    out.write_all(b",").map_err(|e| e.to_string())?;
+                }
+                count += 1;
+                let view = tab
+                    .disk
+                    .pending
+                    .unwrap_or_else(|| disk::View::current(tab.ed));
+                let mut item = json!({"path":tab.path,"encoding":tab.encoding,"hash":tab.hash,
+                    "eol":tab.ed.query(SCI_GETEOLMODE),"pinned":tab.pinned,"note":tab.note,
+                    "x":view.x,"pos":view.pos,"line":view.top,"preview":tab.preview});
+                if draft {
+                    item["draft"] = Value::String(tab.ed.text()?);
+                }
+                serde_json::to_writer(&mut out, &item).map_err(|e| e.to_string())?;
             }
-            files::atomic(&path, &encoded, None, Some(&previous))
-        } else {
-            files::atomic(&path, &encoded, None, None)
-        }
+            let rest = json!({"prefs":self.prefs.json(),"active":stored_index,"window":navigation::geometry(app.w),
+                "side":app.side,"expanded":self.prefs.restore.then_some(&app.tree.expanded),
+                "folder":app.folder.as_ref().filter(|_|self.prefs.restore)});
+            let tail = serde_json::to_vec(&rest).map_err(|e| e.to_string())?;
+            out.write_all(b"],")
+                .and_then(|_| out.write_all(&tail[1..]))
+                .and_then(|_| out.flush())
+                .map_err(|e| e.to_string())
+        })
     }
 }
 impl App {
@@ -278,8 +306,13 @@ impl App {
                 self.side = false;
             }
         }
+        if let Some(message) = self.store.recovery_notice.take() {
+            self.notice = message;
+        }
         if missing > 0 {
-            self.notice = format!("{missing} files could not be restored");
+            self.notice = format!(
+                "{missing} files could not be restored. Check their locations or reconnect the drive."
+            );
         }
     }
     pub fn add(
@@ -295,6 +328,7 @@ impl App {
         let lang = path.as_deref().map(language::language).unwrap_or("Text");
         let tab = Tab {
             ed,
+            identity: path.as_deref().map(files::identity),
             path,
             encoding: enc.into(),
             hash,
@@ -331,15 +365,20 @@ impl App {
             }
             return self.browse(p);
         }
-        if let Some(i) = self
-            .tabs
-            .iter()
-            .position(|t| t.path.as_ref().is_some_and(|x| files::same(x, &p)))
-        {
+        let identity = files::identity(&p);
+        if let Some(i) = self.tabs.iter().position(|t| {
+            t.identity.as_ref() == Some(&identity)
+                || t.path
+                    .as_ref()
+                    .is_some_and(|q| q.as_os_str().eq_ignore_ascii_case(p.as_os_str()))
+        }) {
             self.switch(i);
             return Ok(());
         }
         let start = Instant::now();
+        // Use metadata captured before reading. An edit racing the read is
+        // detected by the next poll without hashing every fresh file twice.
+        let stamp = if network { None } else { disk::stamp(&p) };
         let (text, enc, hash) = if network {
             (String::new(), files::UTF8, String::new())
         } else {
@@ -352,6 +391,7 @@ impl App {
             && !self.active().dirty()
             && self.ed().query(SCI_GETLENGTH) == 0;
         self.add(Some(p.clone()), &text, enc, hash, false)?;
+        self.tabs[self.index].disk.stamp = stamp;
         if network {
             let tab = &mut self.tabs[self.index];
             tab.ed.send(SCI_SETREADONLY, 1, 0);
@@ -377,12 +417,10 @@ impl App {
         }
         self.index = i;
         let ed = self.ed();
-        ACTIVE.set(ed.hwnd);
-        for tab in &self.tabs {
-            if tab.ed.hwnd != ed.hwnd {
-                unsafe {
-                    ShowWindow(tab.ed.hwnd, SW_HIDE);
-                }
+        let previous = ACTIVE.replace(ed.hwnd);
+        if previous != ed.hwnd && self.tabs.iter().any(|t| t.ed.hwnd == previous) {
+            unsafe {
+                ShowWindow(previous, SW_HIDE);
             }
         }
         self.notice.clear();
@@ -437,6 +475,7 @@ impl App {
         let tab = &mut self.tabs[self.index];
         tab.disk = Default::default();
         tab.hash = files::digest(&data);
+        tab.identity = Some(files::identity(&path));
         tab.path = Some(path.clone());
         tab.note = false;
         tab.forced = false;

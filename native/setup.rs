@@ -82,7 +82,7 @@ fn shortcut(dest: &Path, verify: bool) -> io::Result<()> {
     // Pass paths as data, including usernames with quotes or special characters.
     let script = r#"
         $ErrorActionPreference='Stop'
-        $dir=if ($env:MTE_VERIFY -eq '1') { $env:MTE_DIR } else { [Environment]::GetFolderPath('Programs') }
+        $dir=if ($env:MTE_VERIFY -eq '1') { Split-Path -Parent $env:MTE_DIR } else { [Environment]::GetFolderPath('Programs') }
         $shell=New-Object -ComObject WScript.Shell
         $target=Join-Path $env:MTE_DIR 'MyTextEditor.exe'
         $link=Join-Path $dir 'MyTextEditor.lnk'
@@ -94,6 +94,7 @@ fn shortcut(dest: &Path, verify: bool) -> io::Result<()> {
         if ($shell.CreateShortcut($temp).TargetPath -ne $target) {throw 'Cannot verify shortcut'}
         if ([IO.File]::Exists($link)) { [IO.File]::Replace($temp,$link,[System.Management.Automation.Language.NullString]::Value) }
         else { [IO.File]::Move($temp,$link) }
+        if ($shell.CreateShortcut($link).TargetPath -ne $target) {throw 'Shortcut points to the wrong version'}
     "#;
     let result =
         Command::new(folder("SystemRoot")?.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
@@ -115,10 +116,32 @@ fn run(mode: &str) -> io::Result<()> {
         let root = env::temp_dir().join(format!("MyTextEditor-test-{}", std::process::id()));
         fs::create_dir(&root)?;
         let result = (|| {
+            // Simulate an existing version, its shortcut and an unrelated draft.
+            // All operations stay inside the disposable verification directory.
+            let prior = root.join("previous");
+            fs::create_dir(&prior)?;
+            let old = prior.join("MyTextEditor.exe");
+            fs::write(&old, b"prior payload")?;
+            shortcut(&prior, true)?;
+            let draft = root.join("session.json");
+            fs::write(&draft, b"preserved draft")?;
             let dest = extract(&root)?;
             shortcut(&dest, true)?;
             shortcut(&extract(&root)?, true)?;
-            verify_payload(&dest)
+            verify_payload(&dest)?;
+            if fs::read(&old)? != b"prior payload" {
+                return Err(io::Error::other("Earlier version changed"));
+            }
+            // Exercise the documented manual uninstall, preserving unrelated data.
+            fs::remove_file(root.join("MyTextEditor.lnk"))?;
+            for (name, _) in FILES {
+                fs::remove_file(dest.join(name))?;
+            }
+            fs::remove_dir(&dest)?;
+            if fs::read(&draft)? != b"preserved draft" || dest.exists() {
+                return Err(io::Error::other("Uninstall verification failed"));
+            }
+            Ok(())
         })();
         fs::remove_dir_all(root)?;
         return result;

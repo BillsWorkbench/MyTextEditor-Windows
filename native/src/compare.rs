@@ -162,12 +162,12 @@ struct View {
     syncing: Cell<bool>,
     ratio: Cell<i32>,
     dragging: Cell<bool>,
-    font: HFONT,
+    font: Cell<HFONT>,
 }
 impl Drop for View {
     fn drop(&mut self) {
         unsafe {
-            DeleteObject(self.font);
+            DeleteObject(self.font.get());
         }
     }
 }
@@ -253,6 +253,7 @@ pub(super) fn open(owner: HWND, paths: &[PathBuf; 2], show: bool) -> Res<HWND> {
         wc.hInstance = GetModuleHandleW(null());
         wc.lpszClassName = class.as_ptr();
         wc.lpfnWndProc = Some(proc);
+        wc.hIcon = app_icon(wc.hInstance);
         wc.hCursor = LoadCursorW(null_mut(), IDC_ARROW);
         if RegisterClassW(&wc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
             return Err("Could not register comparison window.".into());
@@ -300,7 +301,7 @@ pub(super) fn open(owner: HWND, paths: &[PathBuf; 2], show: bool) -> Res<HWND> {
             syncing: Cell::new(false),
             ratio: Cell::new(500),
             dragging: Cell::new(false),
-            font: chrome::font(w, "Segoe UI", 14, 500),
+            font: Cell::new(chrome::font(w, "Segoe UI", 14, 500)),
         });
         SetWindowLongPtrW(w, GWLP_USERDATA, Box::into_raw(view) as isize);
         SendMessageW(w, WM_SIZE, 0, 0);
@@ -410,6 +411,22 @@ unsafe extern "system" fn proc(w: HWND, msg: u32, wp: usize, lp: isize) -> isize
             .min((width - p(150)).max(0));
         let (x, y) = (lp as i16 as i32, (lp >> 16) as i16 as i32);
         match msg {
+            WM_DPICHANGED if lp != 0 => {
+                let r = &*(lp as *const RECT);
+                DeleteObject(v.font.replace(chrome::font(w, "Segoe UI", 14, 500)));
+                for ed in v.editors {
+                    ed.send(SCI_SETMARGINWIDTHN, 0, p(84) as isize);
+                }
+                SetWindowPos(
+                    w,
+                    null_mut(),
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
             WM_SIZE => {
                 chrome::place(
                     v.editors[0].hwnd,
@@ -451,7 +468,7 @@ unsafe extern "system" fn proc(w: HWND, msg: u32, wp: usize, lp: isize) -> isize
                     rect(p(14), 0, width - p(262), p(40)),
                     &title,
                     ink,
-                    v.font,
+                    v.font.get(),
                     false,
                 );
                 for (i, label) in ["Previous", "Next  F7"].iter().enumerate() {
@@ -462,7 +479,7 @@ unsafe extern "system" fn proc(w: HWND, msg: u32, wp: usize, lp: isize) -> isize
                         box_,
                         label,
                         if v.changes.is_empty() { dim } else { accent },
-                        v.font,
+                        v.font.get(),
                         true,
                     );
                 }
@@ -472,7 +489,7 @@ unsafe extern "system" fn proc(w: HWND, msg: u32, wp: usize, lp: isize) -> isize
                         rect(start + p(12), p(40), end - start - p(22), p(35)),
                         &v.titles[i],
                         ink,
-                        v.font,
+                        v.font.get(),
                         false,
                     );
                 }
