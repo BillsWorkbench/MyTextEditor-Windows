@@ -147,3 +147,9 @@ pub const SCI_SETSELECTIONNCARET: u32 = 2576;
 pub const SCI_POINTXFROMPOSITION: u32 = 2164;
 #[cfg(test)]
 pub const SCI_POINTYFROMPOSITION: u32 = 2165;
+
+pub const SCI_MARGINSETTEXT: u32 = 2530;
+pub const SCI_MARGINSETSTYLE: u32 = 2532;
+pub const SCI_MARKERADD: u32 = 2043;
+#[cfg(test)]
+pub const SCI_MARKERGET: u32 = 2046;

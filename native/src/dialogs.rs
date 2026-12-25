@@ -1,7 +1,11 @@
 use super::*;
 use windows_sys::Win32::{System::Com::CoTaskMemFree, UI::Shell::*};
 pub fn file(w: HWND, save: bool, path: Option<&Path>) -> Res<Vec<PathBuf>> {
+    pick(w, save, path, None)
+}
+pub fn pick(w: HWND, save: bool, path: Option<&Path>, title: Option<&str>) -> Res<Vec<PathBuf>> {
     unsafe {
+        let title = title.map(wide);
         let mut buf = vec![0u16; 65536];
         if let Some(p) = path {
             let s = wide(p);
@@ -15,6 +19,7 @@ pub fn file(w: HWND, save: bool, path: Option<&Path>) -> Res<Vec<PathBuf>> {
         let mut ofn: OPENFILENAMEW = zeroed();
         ofn.lStructSize = size_of::<OPENFILENAMEW>() as u32;
         ofn.hwndOwner = w;
+        ofn.lpstrTitle = title.as_ref().map_or(null(), |s| s.as_ptr());
         ofn.lpstrFilter = filters.as_ptr();
         ofn.lpstrFile = buf.as_mut_ptr();
         ofn.nMaxFile = buf.len() as u32;
@@ -116,6 +121,7 @@ pub fn menus(w: HWND) {
         group(file, "Open &recent", &[]);
         for (id, s) in [
             (0, ""),
+            (NOTE, "New Quick Note\tCtrl+Alt+N"),
             (REVERT, "Reload from disk\tCtrl+Shift+R"),
             (PIN, "Pin tab\tCtrl+Shift+P"),
             (SAVE, "&Save\tCtrl+S"),
@@ -142,6 +148,7 @@ pub fn menus(w: HWND) {
                 (MATCHES, "Select all matches\tCtrl+Shift+L"),
                 (ADDMATCH, "Add next match\tCtrl+D"),
                 (DUPLICATE, "Duplicate line\tCtrl+Shift+D"),
+                (COMPARE, "Compare files..."),
                 (COMMENT, "Toggle line comment\tCtrl+/"),
             ],
         );
@@ -155,6 +162,7 @@ pub fn menus(w: HWND) {
                 (NEXT, "Find next\tF3"),
                 (PREV, "Find previous\tShift+F3"),
                 (0, ""),
+                (REGEX, "Use regular expressions"),
                 (FINDDIR, "Find in folder…\tCtrl+Shift+F"),
                 (REPLACEDIR, "Replace in folder…\tCtrl+Shift+H"),
             ],
@@ -164,6 +172,7 @@ pub fn menus(w: HWND) {
             "&View",
             &[
                 (SIDEBAR, "Folder browser\tCtrl+B"),
+                (RESET_PANES, "Reset pane sizes"),
                 (FOLLOW, "Browse active file’s folder"),
                 (PREVIEW, "Live preview\tCtrl+Shift+V"),
                 (0, ""),
@@ -202,6 +211,7 @@ pub fn menus(w: HWND) {
                 (INDENT, "Two-space indentation (off = four)"),
                 (TABS, "Indent with tabs"),
                 (0, ""),
+                (GLOBAL_NOTE, "Global Quick Note shortcut (Ctrl+Alt+N)"),
                 (EXPLORER, "Open with MyTextEditor in File Explorer"),
                 (RESTORE, "Restore tabs on launch"),
                 (UPDATES, "Automatic updates"),
@@ -239,6 +249,8 @@ pub fn sync(app: &App) {
         };
         for (id, val) in [
             (EXPLORER, explorer::enabled()),
+            (REGEX, app.regex),
+            (GLOBAL_NOTE, prefs.global_note),
             (PIN, app.active().pinned),
             (AUTOINDENT, prefs.autoindent),
             (THEME, prefs.dark),

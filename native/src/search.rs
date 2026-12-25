@@ -14,30 +14,49 @@ pub struct Query {
     pub replace: String,
     pub case: bool,
     pub word: bool,
+    pub regex: bool,
+    pub preview_changes: bool,
 }
 impl Query {
     pub fn pattern(&self) -> Res<Regex> {
         if self.find.is_empty() {
             return Err("Enter text to find.".into());
         }
-        let mut f = regex::escape(&self.find);
+        let mut f = if self.regex {
+            self.find.clone()
+        } else {
+            regex::escape(&self.find)
+        };
         if self.word {
-            f = format!(r"\b{f}\b");
+            f = format!(r"\b(?:{f})\b");
         }
         RegexBuilder::new(&f)
             .case_insensitive(!self.case)
+            .multi_line(self.regex)
+            .crlf(self.regex)
             .build()
             .map_err(|e| e.to_string())
     }
+    fn replace_all<'a>(&self, re: &Regex, text: &'a str) -> std::borrow::Cow<'a, str> {
+        if self.regex {
+            re.replace_all(text, self.replace.as_str())
+        } else {
+            re.replace_all(text, NoExpand(&self.replace))
+        }
+    }
+
     pub fn edit(&self, ed: Editor, action: usize) -> Res<String> {
         let regex = self.pattern()?;
+        if matches!(action, REPLACE | ALL) && ed.query(SCI_GETREADONLY) != 0 {
+            return Err("This file is read-only.".into());
+        }
         let s = ed.text()?;
         let a = ed.query(SCI_GETSELECTIONSTART) as usize;
         let b = ed.query(SCI_GETSELECTIONEND) as usize;
         if action == ALL {
             let count = regex.find_iter(&s).count();
             if count != 0 {
-                let new = regex.replace_all(&s, NoExpand(&self.replace));
+                let new = self.replace_all(&regex, &s);
                 ed.query(SCI_BEGINUNDOACTION);
                 ed.replace(0, s.len(), &new);
                 ed.query(SCI_ENDUNDOACTION);
@@ -45,19 +64,45 @@ impl Query {
             }
             return Ok(format!("{count} replacements"));
         }
-        if action == REPLACE && regex.find_at(&s, a).is_some_and(|m| m.range() == (a..b)) {
-            ed.replace(a, b, &self.replace);
-            ed.select(a + self.replace.len(), a + self.replace.len());
-            return Ok("Replaced one match".into());
+        if action == REPLACE {
+            if let Some(caps) = regex
+                .captures_at(&s, a)
+                .filter(|c| c.get(0).unwrap().range() == (a..b))
+            {
+                let mut value = String::new();
+                if self.regex {
+                    caps.expand(&self.replace, &mut value);
+                } else {
+                    value.push_str(&self.replace);
+                }
+                ed.replace(a, b, &value);
+                let pos = a + value.len();
+                ed.select(pos, pos);
+                return Ok("Replaced one match".into());
+            }
         }
+        // A zero-width match leaves the caret unchanged. Skip it on the next
+        // search, advancing by a whole UTF-8 character even for non-ASCII text.
         let m = if action == PREV {
             regex
                 .find_iter(&s)
-                .take_while(|m| m.end() <= a)
+                .take_while(|m| m.end() <= a && m.start() < a)
                 .last()
                 .or_else(|| regex.find_iter(&s).last())
         } else {
-            regex.find_at(&s, b).or_else(|| regex.find(&s))
+            regex
+                .find_at(&s, b)
+                .and_then(|m| {
+                    if a == b && m.end() == b {
+                        s[b..]
+                            .chars()
+                            .next()
+                            .and_then(|ch| regex.find_at(&s, b + ch.len_utf8()))
+                    } else {
+                        Some(m)
+                    }
+                })
+                .or_else(|| regex.find(&s))
         };
         if let Some(m) = m {
             ed.select(m.start(), m.end());
@@ -142,20 +187,41 @@ pub fn folder(root: PathBuf, q: Query, open: HashSet<String>, cancel: Cancel) ->
             let mut count = 0;
             let mut at = 0;
             let mut line = 1;
-            for m in re.find_iter(&text) {
+            for caps in re.captures_iter(&text) {
+                let m = caps.get(0).unwrap();
                 if out.rows.len() == 5000 {
                     out.truncated = true;
                     return Ok(out);
                 }
                 count += 1;
                 line += text[at..m.start()].matches('\n').count();
-                at = m.end();
+                at = m.start();
                 let rel = p.strip_prefix(&out.root).unwrap_or(&p).display();
-                let excerpt: String = text[m.start()..]
-                    .chars()
-                    .take(95)
-                    .take_while(|&c| c != '\r' && c != '\n')
-                    .collect();
+                let excerpt = if out.query.preview_changes {
+                    let mut after = String::new();
+                    if out.query.regex {
+                        caps.expand(&out.query.replace, &mut after);
+                    } else {
+                        after.push_str(&out.query.replace);
+                    }
+                    let short = |s: &str| -> String {
+                        if s.is_empty() {
+                            return "(empty)".into();
+                        }
+                        let mut v: String = s.chars().take(60).collect();
+                        if v.len() < s.len() {
+                            v.push('\u{2026}');
+                        }
+                        v.replace('\r', "\\r").replace('\n', "\\n")
+                    };
+                    format!("{}  \u{2192}  {}", short(m.as_str()), short(&after))
+                } else {
+                    text[m.start()..]
+                        .chars()
+                        .take(95)
+                        .take_while(|&c| c != '\r' && c != '\n')
+                        .collect()
+                };
                 out.rows.push(Row {
                     path: p.clone(),
                     pos: m.start(),
@@ -200,7 +266,7 @@ impl Results {
                 if hash != file.hash {
                     return Err("Changed since preview".into());
                 }
-                let new = re.replace_all(&s, NoExpand(&self.query.replace));
+                let new = self.query.replace_all(&re, &s);
                 let bak = p.with_file_name(format!("{}.{stamp}.mte-bak", files::name(p)));
                 files::atomic(p, &files::encode(&new, enc)?, Some(&hash), Some(&bak))
             };
@@ -231,6 +297,8 @@ fn folder_replace_protects_open_and_changed_files() {
         replace: "$5".into(),
         case: false,
         word: true,
+        regex: false,
+        preview_changes: false,
     };
     let r = folder(
         dir.clone(),
@@ -247,5 +315,36 @@ fn folder_replace_protects_open_and_changed_files() {
     assert_eq!(std::fs::read(dir.join("b")).unwrap(), b"changed");
     assert_eq!(std::fs::read(dir.join("c")).unwrap(), b"$5 $5 ones\r\n");
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 4);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn regex_folder_captures_and_literal_dollars() {
+    let dir = std::env::temp_dir().join(format!(
+        "mte-regex5-{}-{}",
+        std::process::id(),
+        files::now()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("list.txt");
+    std::fs::write(&path, "A-21\r\nb-54\r\nC-88").unwrap();
+    let q = Query {
+        regex: true,
+        preview_changes: true,
+        case: true,
+        word: false,
+        find: r"^([A-Z])-(\d+)$".into(),
+        replace: "$2 / $1 / $$".into(),
+    };
+    let r = folder(dir.clone(), q, HashSet::new(), Cancel::default()).unwrap();
+    assert_eq!(r.rows.len(), 2);
+    assert!(r.rows[0].description.contains("21 / A / $"));
+    assert_eq!(r.plan[0].count, 2);
+    r.apply(&[]).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(path).unwrap(),
+        "21 / A / $\r\nb-54\r\n88 / C / $"
+    );
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
     std::fs::remove_dir_all(dir).unwrap();
 }

@@ -12,6 +12,7 @@ pub struct Tab {
     pub number: usize,
     pub preview: bool,
     pub pinned: bool,
+    pub note: bool,
     pub disk: disk::Disk,
 }
 impl Tab {
@@ -28,10 +29,13 @@ impl Tab {
         self.forced || self.ed.query(SCI_GETMODIFY) != 0
     }
     pub fn title(&self) -> String {
-        self.path
-            .as_deref()
-            .map(files::name)
-            .unwrap_or_else(|| format!("Untitled {}", self.number))
+        self.path.as_deref().map(files::name).unwrap_or_else(|| {
+            if self.note {
+                format!("Quick Note {}", self.number)
+            } else {
+                format!("Untitled {}", self.number)
+            }
+        })
     }
     pub fn apply(&self, p: &Prefs) -> Res<()> {
         self.ed.syntax(self.lang, p.dark)?;
@@ -49,6 +53,10 @@ impl Tab {
 }
 pub struct Prefs {
     pub dark: bool,
+    pub global_note: bool,
+    pub folder_width: i32,
+    pub preview_share: i32,
+    pub result_height: i32,
     pub indent: usize,
     pub autoindent: bool,
     pub tabs: bool,
@@ -64,6 +72,10 @@ impl Prefs {
         let flag = |key: &str| v[key].as_bool().unwrap_or(false);
         Self {
             dark: flag("dark"),
+            global_note: flag("global_note"),
+            folder_width: v["folder_width"].as_i64().unwrap_or(226).clamp(144, 2000) as i32,
+            preview_share: v["preview_share"].as_i64().unwrap_or(500).clamp(100, 900) as i32,
+            result_height: v["result_height"].as_i64().unwrap_or(174).clamp(80, 2000) as i32,
             autoindent: v["autoindent"].as_bool().unwrap_or(true),
             indent: if v["indent"] == 2 { 2 } else { 4 },
             tabs: flag("tabs"),
@@ -82,7 +94,7 @@ impl Prefs {
         }
     }
     fn json(&self) -> Value {
-        json!({"autoindent":self.autoindent,"dark":self.dark,"indent":self.indent,"tabs":self.tabs,"zoom":self.zoom,"current":self.current,"spaces":self.spaces,"restore":self.restore,"updates":self.updates,"recent":self.recent})
+        json!({"global_note":self.global_note,"folder_width":self.folder_width,"preview_share":self.preview_share,"result_height":self.result_height,"autoindent":self.autoindent,"dark":self.dark,"indent":self.indent,"tabs":self.tabs,"zoom":self.zoom,"current":self.current,"spaces":self.spaces,"restore":self.restore,"updates":self.updates,"recent":self.recent})
     }
 }
 pub struct Store {
@@ -158,7 +170,7 @@ impl Store {
                 None
             };
             list.push(json!({"path":tab.path,"encoding":tab.encoding,"hash":tab.hash,"draft":draft,"eol":tab.ed.query(SCI_GETEOLMODE),
-                "pinned":tab.pinned,"x":view.x,
+                "pinned":tab.pinned,"note":tab.note,"x":view.x,
                 "pos":view.pos,"line":view.top,"preview":tab.preview}));
         }
         let data = json!({"prefs":self.prefs.json(),"documents":list,"active":stored_index,"window":navigation::geometry(app.w),"side":app.side,"expanded":self.prefs.restore.then_some(&app.tree.expanded),"folder":app.folder.as_ref().filter(|_|self.prefs.restore)});
@@ -253,6 +265,7 @@ impl App {
             } else {
                 view.apply(ed);
             }
+            self.tabs[self.index].note = item["note"].as_bool().unwrap_or(false);
             self.tabs[self.index].pinned = item["pinned"].as_bool().unwrap_or(false);
             self.tabs[self.index].preview = item["preview"].as_bool().unwrap_or(false);
         }
@@ -290,6 +303,7 @@ impl App {
             number: self.serial,
             preview: false,
             pinned: false,
+            note: false,
             disk: Default::default(),
         };
         if let Err(e) = tab
@@ -424,6 +438,7 @@ impl App {
         tab.disk = Default::default();
         tab.hash = files::digest(&data);
         tab.path = Some(path.clone());
+        tab.note = false;
         tab.forced = false;
         tab.ed.query(SCI_SETSAVEPOINT);
         let lang = language::language(&path);

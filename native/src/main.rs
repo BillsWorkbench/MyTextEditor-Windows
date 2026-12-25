@@ -3,6 +3,7 @@ mod bundle;
 mod chrome;
 mod code;
 mod commands;
+mod compare;
 mod dialogs;
 mod disk;
 mod editor;
@@ -17,6 +18,7 @@ mod render_check;
 mod search;
 #[cfg(test)]
 mod smoke;
+mod tree;
 mod updates;
 mod workspace;
 use commands::*;
@@ -88,6 +90,8 @@ struct App {
     index: usize,
     serial: usize,
     drag: Option<(usize, usize, i32)>,
+    resizing: Option<chrome::Divider>,
+    naming: Option<tree::NameAction>,
     tree: navigation::Tree,
     side: bool,
     folder: Option<PathBuf>,
@@ -96,6 +100,7 @@ struct App {
     mode: usize,
     case: bool,
     word: bool,
+    regex: bool,
     results: Option<search::Results>,
     worker: Option<(search::Cancel, Receiver<Res<search::Results>>)>,
     notice: String,
@@ -118,6 +123,8 @@ impl App {
             index: 0,
             serial: 0,
             drag: None,
+            resizing: None,
+            naming: None,
             tree: Default::default(),
             side: false,
             folder: None,
@@ -126,6 +133,7 @@ impl App {
             mode: 0,
             case: false,
             word: false,
+            regex: false,
             results: None,
             worker: None,
             notice: String::new(),
@@ -170,6 +178,17 @@ impl App {
         let ctrl = down(VK_CONTROL);
         let shift = down(VK_SHIFT);
         let alt = down(VK_MENU);
+        if self.naming.is_some() && (target == self.ui.name || key == VK_ESCAPE) {
+            match key {
+                VK_ESCAPE => self.command(NAME_CANCEL)?,
+                VK_RETURN => self.command(NAME_OK)?,
+                VK_A if ctrl => unsafe {
+                    SendMessageW(target, EM_SETSEL, 0, -1);
+                },
+                _ => return Ok(false),
+            }
+            return Ok(true);
+        }
         let input = target == self.ui.line || target == self.ui.find || target == self.ui.repl;
         let id = if key == VK_ESCAPE && self.mode != 0 {
             HIDE
@@ -199,6 +218,10 @@ impl App {
             } else {
                 NEXT
             }
+        } else if target == self.ui.list && key == VK_F2 {
+            RENAME
+        } else if target == self.ui.list && key == VK_DELETE {
+            TRASH
         } else if key == VK_RETURN && target == self.ui.list {
             LIST
         } else if key == VK_RETURN && target == self.ui.results {
@@ -214,6 +237,8 @@ impl App {
             return Ok(true);
         } else if key == VK_F3 {
             if shift { PREV } else { NEXT }
+        } else if ctrl && alt && key == VK_N && !shift {
+            NOTE
         } else if ctrl && alt && key == VK_S {
             SAVEALL
         } else if ctrl && !alt {
@@ -326,17 +351,30 @@ impl App {
                     EndPaint(w, &ps);
                 }
                 WM_ERASEBKGND => return Ok(Some(1)),
+                WM_HOTKEY if wp == NOTE => self.command(NOTE)?,
                 WM_INITMENU => dialogs::sync(self),
                 WM_DROPFILES => self.drop_files(wp as HDROP)?,
+                WM_CONTEXTMENU if wp as HWND == self.ui.list => self.tree_menu(lp)?,
+                WM_MOUSELEAVE => self.ui.hover(w, None),
                 WM_RBUTTONUP | WM_MOUSEMOVE | WM_LBUTTONUP => {
                     let p = POINT {
                         x: lp as i16 as i32,
                         y: (lp >> 16) as i16 as i32,
                     };
+                    if msg == WM_MOUSEMOVE && self.resizing.is_none() && self.drag.is_none() {
+                        self.ui.hover(w, Some(p));
+                    }
                     let target = self.tab_at(p);
                     if msg == WM_RBUTTONUP {
                         if let Some(i) = target {
                             self.tab_menu(i, p)?;
+                        }
+                    } else if let Some(divider) = self.resizing {
+                        self.resize_pane(divider, p);
+                        if msg == WM_LBUTTONUP {
+                            self.resizing = None;
+                            ReleaseCapture();
+                            self.snapshot_later();
                         }
                     } else if let Some((from, to, origin)) = self.drag {
                         let target = target.filter(|_| (p.x - origin).abs() >= px(w, 5));
@@ -356,6 +394,7 @@ impl App {
                     }
                 }
                 WM_CAPTURECHANGED | WM_CANCELMODE => {
+                    self.resizing = None;
                     self.drag = None;
                     InvalidateRect(w, null(), 0);
                 }
@@ -364,7 +403,11 @@ impl App {
                         x: lp as i16 as i32,
                         y: (lp >> 16) as i16 as i32,
                     };
-                    if let Some(mut id) = self.ui.hit(p) {
+                    if let Some(divider) = self.divider_at(p).filter(|_| msg == WM_LBUTTONDOWN) {
+                        self.resizing = Some(divider);
+                        SetCapture(w);
+                        SetCursor(LoadCursorW(null_mut(), divider.cursor()));
+                    } else if let Some(mut id) = self.ui.hit(p) {
                         if msg == WM_MBUTTONDOWN {
                             if (TAB..TAB_CLOSE).contains(&id) {
                                 id = id - TAB + TAB_CLOSE
@@ -385,6 +428,10 @@ impl App {
                     let mut p: POINT = zeroed();
                     GetCursorPos(&mut p);
                     ScreenToClient(w, &mut p);
+                    if let Some(divider) = self.resizing.or_else(|| self.divider_at(p)) {
+                        SetCursor(LoadCursorW(null_mut(), divider.cursor()));
+                        return Ok(Some(1));
+                    }
                     if self.ui.hit(p).is_some() || occurrences::point(w, ed, p, false) {
                         SetCursor(LoadCursorW(null_mut(), IDC_HAND));
                         return Ok(Some(1));
@@ -477,6 +524,7 @@ unsafe extern "system" fn window(w: HWND, msg: u32, wp: usize, lp: isize) -> isi
             return explorer::receive(w, lp);
         }
         if msg == WM_DESTROY {
+            UnregisterHotKey(w, NOTE as i32);
             PostQuitMessage(0);
             return 0;
         }
@@ -617,6 +665,11 @@ unsafe fn run(start: Instant, bench: bool, paths: Vec<PathBuf>) -> Res<()> {
         let mut app = App::new(w, store, bench, start)?;
         if !bench {
             app.restore();
+            if app.store.prefs.global_note {
+                if let Err(e) = app.note_shortcut(true) {
+                    app.notice = e;
+                }
+            }
         }
         for path in paths {
             if let Err(e) = app.open(&path, !bench) {
@@ -663,6 +716,13 @@ unsafe fn run(start: Instant, bench: bool, paths: Vec<PathBuf>) -> Res<()> {
 
 unsafe fn dispatch_input(w: HWND, list: HWND, m: &MSG) -> Res<()> {
     unsafe {
+        if m.message == WM_KEYDOWN && GetAncestor(m.hwnd, GA_ROOT) != w {
+            if !compare::key(m) {
+                TranslateMessage(m);
+                DispatchMessageW(m);
+            }
+            return Ok(());
+        }
         if m.message == WM_KEYDOWN
             && APP.with_borrow_mut(|slot| slot.as_mut().unwrap().key(m.wParam as u16, m.hwnd))?
         {
@@ -672,7 +732,7 @@ unsafe fn dispatch_input(w: HWND, list: HWND, m: &MSG) -> Res<()> {
             && m.hwnd == ACTIVE.get()
             && APP.with_borrow(|slot| {
                 let a = slot.as_ref().unwrap();
-                a.ed().type_pair(m.wParam, a.active().path.as_deref())
+                !a.active().note && a.ed().type_pair(m.wParam, a.active().path.as_deref())
             })
         {
             occurrences::schedule(w, false);

@@ -70,10 +70,44 @@ pub const EXPLORER: usize = 198;
 pub const AUTOINDENT: usize = 199;
 pub const ENC: usize = 200;
 pub const EOL: usize = 210;
+pub const REGEX: usize = 220;
+pub const NOTE: usize = 221;
+pub const GLOBAL_NOTE: usize = 222;
+pub const COMPARE: usize = 223;
+pub const NEW_FILE: usize = 224;
+pub const NEW_FOLDER: usize = 225;
+pub const RENAME: usize = 226;
+pub const TRASH: usize = 227;
+pub const NAME_OK: usize = 228;
+pub const NAME_CANCEL: usize = 229;
+pub const RESET_PANES: usize = 230;
 pub const TAB: usize = 1000;
 pub const TAB_CLOSE: usize = 32000;
 
 impl App {
+    pub fn note_shortcut(&mut self, enable: bool) -> Res<()> {
+        unsafe {
+            if enable {
+                if RegisterHotKey(
+                    self.w,
+                    NOTE as i32,
+                    MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+                    VK_N as u32,
+                ) == 0
+                {
+                    self.store.prefs.global_note = false;
+                    return Err(
+                        "Ctrl+Alt+N is unavailable. Quick Note is still available from File."
+                            .into(),
+                    );
+                }
+            } else {
+                UnregisterHotKey(self.w, NOTE as i32);
+            }
+        }
+        self.store.prefs.global_note = enable;
+        Ok(())
+    }
     pub fn update_indicators(&mut self) {
         self.ui.sync_modified(&self.entries, &self.tabs);
         let tab = self.active();
@@ -135,6 +169,8 @@ impl App {
             replace: chrome::get(self.ui.repl),
             case: self.case,
             word: self.word,
+            regex: self.regex,
+            preview_changes: self.mode == 4,
         }
     }
     fn search_bar(&mut self, mode: usize) -> Res<()> {
@@ -142,7 +178,7 @@ impl App {
             return Ok(());
         }
         let ed = self.ed();
-        if ed.query(SCI_GETSELECTIONS) == 1 {
+        if !self.regex && ed.query(SCI_GETSELECTIONS) == 1 {
             let n = ed.query(SCI_GETSELTEXT);
             if (1..=8192).contains(&n) {
                 let mut buf = vec![0u8; n as usize + 1];
@@ -172,6 +208,7 @@ impl App {
             return Ok(());
         }
         self.stop_search();
+        self.layout();
         let q = self.query();
         q.pattern()?;
         let root = self.folder.clone().unwrap();
@@ -277,7 +314,26 @@ impl App {
     pub fn command(&mut self, id: usize) -> Res<()> {
         let ed = self.ed();
         self.notice.clear();
+        if self.naming.is_some()
+            && !matches!(
+                id,
+                NAME_OK | NAME_CANCEL | NEW_FILE | NEW_FOLDER | RENAME | TRASH
+            )
+        {
+            self.naming = None;
+            self.layout();
+        }
         match id {
+            NEW_FILE | NEW_FOLDER | RENAME | TRASH => self.start_tree_action(id)?,
+            NAME_OK => self.finish_name()?,
+            NAME_CANCEL => {
+                self.naming = None;
+                self.layout();
+                unsafe {
+                    SetFocus(self.ui.list);
+                }
+            }
+            COMPARE => compare::choose(self.w)?,
             EXPLORER => explorer::toggle(self.w)?,
             REVERT => {
                 if self.active().path.is_none() {
@@ -287,6 +343,26 @@ impl App {
             }
             PIN => self.toggle_pin(),
             NEW => self.blank()?,
+            NOTE => {
+                self.blank()?;
+                self.tabs[self.index].note = true;
+                unsafe {
+                    if IsIconic(self.w) != 0 {
+                        ShowWindow(self.w, SW_RESTORE);
+                    }
+                    SetForegroundWindow(self.w);
+                    SetFocus(self.ed().hwnd);
+                }
+                self.notice = "Quick Note     Ctrl+S to save as a file".into();
+            }
+            GLOBAL_NOTE => self.note_shortcut(!self.store.prefs.global_note)?,
+            RESET_PANES => {
+                let prefs = &mut self.store.prefs;
+                prefs.folder_width = 226;
+                prefs.preview_share = 500;
+                prefs.result_height = 174;
+                self.layout();
+            }
             OPEN => {
                 for p in dialogs::file(self.w, false, None)? {
                     self.open(&p, true)?;
@@ -388,6 +464,17 @@ impl App {
                 unsafe {
                     SetFocus(ed.hwnd);
                 }
+            }
+            REGEX => {
+                self.regex = !self.regex;
+                if self.mode == 0 || self.mode == 5 {
+                    self.search_bar(1)?;
+                }
+                self.notice = if self.regex {
+                    "Regex on. Use $1 or ${name} in replacements.".into()
+                } else {
+                    "Literal search".into()
+                };
             }
             CASE => self.case = !self.case,
             WORD => self.word = !self.word,

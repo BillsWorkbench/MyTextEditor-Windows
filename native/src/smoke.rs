@@ -493,3 +493,156 @@ fn native_input_and_posted_selection_refresh() {
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
+
+#[test]
+fn phase5_tree_operations_protect_drafts_and_renames() {
+    unsafe {
+        let dir =
+            std::env::temp_dir().join(format!("mte-tree5-{}-{}", std::process::id(), files::now()));
+        let root = dir.join("test");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut a = test_app(&dir);
+        a.blank().unwrap();
+        a.browse(root.clone()).unwrap();
+        let select = |a: &App, path: &Path| {
+            let i = a.entries.iter().position(|p| p == path).unwrap();
+            SendMessageW(a.ui.list, LB_SETCURSEL, i, 0);
+        };
+        let name = |a: &mut App, id: usize, value: &str| -> Res<()> {
+            a.command(id)?;
+            SetWindowTextW(a.ui.name, wide(value).as_ptr());
+            a.command(NAME_OK)
+        };
+        assert!(name(&mut a, NEW_FILE, "..\\escape").is_err());
+        assert!(!dir.join("escape").exists());
+        a.command(NAME_CANCEL).unwrap();
+        name(&mut a, NEW_FOLDER, "Folder").unwrap();
+        let folder = root.join("Folder");
+        select(&a, &folder);
+        name(&mut a, NEW_FILE, "one.txt").unwrap();
+        let original = folder.join("one.txt");
+        assert_eq!(a.active().path.as_ref(), Some(&original));
+        a.ed().replace(0, 0, "unsaved");
+        let other = folder.join("two.py");
+        std::fs::write(&other, "other").unwrap();
+        select(&a, &original);
+        assert!(name(&mut a, RENAME, "two.py").is_err());
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "other");
+        a.command(NAME_CANCEL).unwrap();
+        name(&mut a, RENAME, "one.py").unwrap();
+        assert_eq!(a.active().lang, "Python");
+        select(&a, &folder);
+        name(&mut a, RENAME, "Renamed").unwrap();
+        let renamed = root.join("Renamed");
+        let path = renamed.join("one.py");
+        assert_eq!(a.active().path.as_ref(), Some(&path));
+        assert_eq!(a.store.prefs.recent[0], path);
+        assert!(a.tree.expanded.contains(&renamed));
+        assert_eq!(a.ed().text().unwrap(), "unsaved");
+        assert!(a.active().dirty());
+        assert!(
+            a.delete_entry(&renamed, |_, _| panic!("protected draft"))
+                .is_err()
+        );
+        a.command(SAVE).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "unsaved");
+        a.delete_entry(&renamed, |_, _| Ok(false)).unwrap();
+        assert!(path.exists());
+        assert_eq!(a.active().path.as_ref(), Some(&path));
+        // Substitute a private holding folder for the user's Windows Recycle Bin.
+        a.delete_entry(&renamed, |_, p| {
+            std::fs::rename(p, dir.join("removed")).unwrap();
+            Ok(true)
+        })
+        .unwrap();
+        assert!(a.entries.is_empty());
+        assert!(a.active().path.is_none());
+        assert!(a.store.prefs.recent.is_empty());
+        DestroyWindow(a.w);
+        drop(a);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn phase5_quick_note_pane_sizes_and_regex() {
+    unsafe {
+        let dir = std::env::temp_dir().join(format!(
+            "mte-panes5-{}-{}",
+            std::process::id(),
+            files::now()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let mut a = test_app(&dir);
+        a.blank().unwrap();
+        a.command(NOTE).unwrap();
+        assert!(a.active().note);
+        assert!(!a.store.prefs.global_note);
+        let ed = a.ed();
+        ed.replace(0, 0, "alpha-27\r\nbeta-31");
+        a.command(SHOWREPLACE).unwrap();
+        a.command(REGEX).unwrap();
+        SetWindowTextW(a.ui.find, wide(r"^(\w+)-(?<n>\d+)$").as_ptr());
+        SetWindowTextW(a.ui.repl, wide("$n $1").as_ptr());
+        ed.select(0, 0);
+        a.command(NEXT).unwrap();
+        assert_eq!(ed.query(SCI_GETSELECTIONEND), 8);
+        a.command(REPLACE).unwrap();
+        assert_eq!(ed.text().unwrap(), "27 alpha\r\nbeta-31");
+        a.command(UNDO).unwrap();
+        a.command(ALL).unwrap();
+        assert_eq!(ed.text().unwrap(), "27 alpha\r\n31 beta");
+        a.command(UNDO).unwrap();
+        SetWindowTextW(a.ui.find, wide("[").as_ptr());
+        assert!(a.command(ALL).is_err());
+        assert_eq!(ed.text().unwrap(), "alpha-27\r\nbeta-31");
+        a.command(HIDE).unwrap();
+        a.browse(dir.clone()).unwrap();
+        a.command(PREVIEW).unwrap();
+        MoveWindow(a.w, 0, 0, px(a.w, 1080), px(a.w, 700), 0);
+        a.layout();
+        let point = |x: i32, y: i32| (y as isize) << 16 | x as isize;
+        let mut list: RECT = zeroed();
+        GetWindowRect(a.ui.list, &mut list);
+        a.handle(WM_LBUTTONDOWN, 1, point(list.right + 2, list.top + 10))
+            .unwrap();
+        assert!(a.resizing == Some(chrome::Divider::Tree));
+        a.handle(WM_MOUSEMOVE, 1, point(px(a.w, 300), 120)).unwrap();
+        a.handle(WM_LBUTTONUP, 0, point(px(a.w, 300), 120)).unwrap();
+        assert!(a.store.prefs.folder_width > 295);
+        a.resize_pane(
+            chrome::Divider::Preview,
+            POINT {
+                x: px(a.w, 800),
+                y: 100,
+            },
+        );
+        assert!(a.store.prefs.preview_share < 400);
+        a.resize_pane(
+            chrome::Divider::Results,
+            POINT {
+                x: 200,
+                y: px(a.w, 400),
+            },
+        );
+        let sizes = |a: &App| {
+            let p = &a.store.prefs;
+            (p.folder_width, p.preview_share, p.result_height)
+        };
+        let saved = sizes(&a);
+        assert!(saved.2 > 260);
+        a.persist().unwrap();
+        DestroyWindow(a.w);
+        drop(a);
+        let mut b = test_app(&dir);
+        b.restore();
+        assert_eq!(sizes(&b), saved);
+        assert!(b.active().note);
+        assert_eq!(b.ed().text().unwrap(), "alpha-27\r\nbeta-31");
+        b.command(RESET_PANES).unwrap();
+        assert_eq!(sizes(&b), (226, 500, 174));
+        DestroyWindow(b.w);
+        drop(b);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

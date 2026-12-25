@@ -4,7 +4,7 @@ use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 pub fn px(w: HWND, n: i32) -> i32 {
     unsafe { (n * GetDpiForWindow(w) as i32 + 48) / 96 }
 }
-fn rect(x: i32, y: i32, w: i32, h: i32) -> RECT {
+pub(super) fn rect(x: i32, y: i32, w: i32, h: i32) -> RECT {
     RECT {
         left: x,
         top: y,
@@ -12,13 +12,13 @@ fn rect(x: i32, y: i32, w: i32, h: i32) -> RECT {
         bottom: y + h,
     }
 }
-fn fill(dc: HDC, r: RECT, c: u32) {
+pub(super) fn fill(dc: HDC, r: RECT, c: u32) {
     unsafe {
         SetDCBrushColor(dc, c);
         FillRect(dc, &r, GetStockObject(DC_BRUSH) as HBRUSH);
     }
 }
-fn text(dc: HDC, r: RECT, caption: &str, color: u32, font: HFONT, center: bool) {
+pub(super) fn text(dc: HDC, r: RECT, caption: &str, color: u32, font: HFONT, center: bool) {
     unsafe {
         let mut r = r;
         let mut s = wide(caption);
@@ -39,7 +39,7 @@ fn text(dc: HDC, r: RECT, caption: &str, color: u32, font: HFONT, center: bool) 
         SelectObject(dc, old);
     }
 }
-fn font(w: HWND, name: &str, size: i32, weight: i32) -> HFONT {
+pub(super) fn font(w: HWND, name: &str, size: i32, weight: i32) -> HFONT {
     unsafe {
         CreateFontW(
             -px(w, size),
@@ -61,6 +61,7 @@ fn font(w: HWND, name: &str, size: i32, weight: i32) -> HFONT {
 }
 pub struct Controls {
     pub line: HWND,
+    pub name: HWND,
     pub find: HWND,
     pub repl: HWND,
     pub list: HWND,
@@ -71,11 +72,13 @@ pub struct Controls {
     dirty_paths: HashSet<String>,
     icons: HFONT,
     pub zones: Vec<(RECT, usize)>,
+    hover: Option<usize>,
     width: i32,
     height: i32,
     top: i32,
     side: i32,
     bottom: i32,
+    split: i32,
 }
 pub fn palette() -> [u32; 6] {
     // chrome, active surface, text, muted, accent, separator (COLORREF)
@@ -206,6 +209,8 @@ impl Controls {
             SendMessageW(list, LB_SETITEMHEIGHT, 0, px(w, 20) as isize);
             let results = child("LISTBOX", liststyle, RESULTS)?;
             let line = child("EDIT", (ES_NUMBER | ES_AUTOHSCROLL) as u32, 187)?;
+            let name = child("EDIT", ES_AUTOHSCROLL as u32, 188)?;
+            SendMessageW(name, EM_SETLIMITTEXT, 255, 0);
             let find = child("EDIT", ES_AUTOHSCROLL as u32, INPUT)?;
             let repl = child("EDIT", ES_AUTOHSCROLL as u32, OUTPUT)?;
             for (h, s) in [(find, "Find"), (repl, "Replace with")] {
@@ -214,6 +219,7 @@ impl Controls {
             }
             Ok(Self {
                 line,
+                name,
                 find,
                 repl,
                 list,
@@ -224,11 +230,13 @@ impl Controls {
                 dirty_paths: HashSet::new(),
                 icons,
                 zones: vec![],
+                hover: None,
                 width: 0,
                 height: 0,
                 top: 0,
                 side: 0,
                 bottom: 0,
+                split: 0,
             })
         }
     }
@@ -280,9 +288,35 @@ impl Controls {
         unsafe {
             let val = dark() as i32;
             DwmSetWindowAttribute(w, 20, (&val as *const i32).cast(), 4);
-            for h in [self.list, self.results, self.find, self.repl, self.line] {
+            for h in [
+                self.list,
+                self.results,
+                self.find,
+                self.repl,
+                self.line,
+                self.name,
+            ] {
                 InvalidateRect(h, null(), 1);
             }
+        }
+    }
+    pub fn hover(&mut self, w: HWND, point: Option<POINT>) {
+        let next = point.and_then(|pt| self.hit(pt));
+        if self.hover == next {
+            return;
+        }
+        unsafe {
+            if next.is_some() && self.hover.is_none() {
+                let mut track = TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: w,
+                    dwHoverTime: 0,
+                };
+                TrackMouseEvent(&mut track);
+            }
+            self.hover = next;
+            InvalidateRect(w, null(), 0);
         }
     }
     pub fn hit(&self, p: POINT) -> Option<usize> {
@@ -301,7 +335,55 @@ impl Drop for Controls {
         }
     }
 }
+#[derive(Clone, Copy, PartialEq)]
+pub enum Divider {
+    Tree,
+    Preview,
+    Results,
+}
+impl Divider {
+    pub fn cursor(self) -> *const u16 {
+        if self == Self::Results {
+            IDC_SIZENS
+        } else {
+            IDC_SIZEWE
+        }
+    }
+}
 impl App {
+    pub fn divider_at(&self, pt: POINT) -> Option<Divider> {
+        let c = &self.ui;
+        let pad = px(self.w, 6);
+        if self.results.is_some() && (c.bottom..c.bottom + pad).contains(&pt.y) {
+            return Some(Divider::Results);
+        }
+        if !(c.top..c.bottom).contains(&pt.y) {
+            return None;
+        }
+        if c.side > 0 && (c.side - pad..c.side).contains(&pt.x) {
+            return Some(Divider::Tree);
+        }
+        let edge = c.width - c.split;
+        if c.split > 0 && (edge..edge + pad).contains(&pt.x) {
+            return Some(Divider::Preview);
+        }
+        None
+    }
+    pub fn resize_pane(&mut self, divider: Divider, pt: POINT) {
+        let c = &self.ui;
+        let p = |n| px(self.w, n);
+        let dip = |n: i32| n * 100 / p(100).max(1);
+        let prefs = &mut self.store.prefs;
+        match divider {
+            Divider::Tree => prefs.folder_width = dip(pt.x + p(3)).clamp(144, 2000),
+            Divider::Preview => {
+                prefs.preview_share =
+                    ((c.width - pt.x + p(3)) * 1000 / (c.width - c.side).max(1)).clamp(100, 900)
+            }
+            Divider::Results => prefs.result_height = dip(c.height - pt.y - p(24)).clamp(80, 2000),
+        }
+        self.layout();
+    }
     pub fn layout(&mut self) {
         if self.tabs.is_empty() {
             return;
@@ -314,26 +396,45 @@ impl App {
         let w = r.right;
         let h = r.bottom;
         let has_results = self.results.is_some();
-        let side = if self.side { p(226).min(w / 3) } else { 0 };
-        let rows = match self.mode {
-            0 => 0,
-            1 | 3 | 5 => 1,
-            _ => 2,
+        let prefs = &self.store.prefs;
+        let side = if self.side {
+            p(prefs.folder_width).min((w - p(350)).max(0))
+        } else {
+            0
+        };
+        let rows = if self.naming.is_some() {
+            1
+        } else {
+            match self.mode {
+                0 => 0,
+                1 | 3 | 5 => 1,
+                _ => 2,
+            }
         };
         let top = p(40 + rows * 36);
-        let bottom = h - p(27) - if has_results { p(174).min(h / 3) } else { 0 };
+        let bottom = h
+            - p(27)
+            - if has_results {
+                p(prefs.result_height).min((h - top - p(95)).max(0))
+            } else {
+                0
+            };
         let split = if self.active().preview {
-            (w - side) / 2
+            ((w - side) * prefs.preview_share / 1000)
+                .max(p(160))
+                .min((w - side - p(175)).max(0))
         } else {
             0
         };
         let ed = self.ed();
         let c = &mut self.ui;
+        c.hover = None;
         c.width = w;
         c.height = h;
         c.top = top;
         c.side = side;
         c.bottom = bottom;
+        c.split = split;
         place(
             c.list,
             rect(p(6), top, side - p(12), bottom - top),
@@ -344,7 +445,12 @@ impl App {
             rect(p(8), bottom + p(30), w - p(16), h - bottom - p(57)),
             has_results,
         );
-        let field = (w - p(354)).max(p(70));
+        let field = (w - p(if self.mode == 5 { 354 } else { 405 })).max(p(70));
+        place(
+            c.name,
+            rect(p(106), p(49), w - p(294), p(21)),
+            self.naming.is_some(),
+        );
         place(
             c.line,
             rect(p(62), p(49), field - p(46), p(21)),
@@ -353,7 +459,7 @@ impl App {
         place(
             c.find,
             rect(p(62), p(49), field - p(46), p(21)),
-            rows > 0 && self.mode != 5,
+            (1..=4).contains(&self.mode),
         );
         place(c.repl, rect(p(62), p(85), field - p(46), p(21)), rows > 1);
         place(
@@ -369,14 +475,14 @@ impl App {
         if let Some(preview) = self.preview {
             place(
                 preview.hwnd,
-                rect(w - split + p(1), top, split - p(1), bottom - top),
+                rect(w - split + p(6), top, split - p(6), bottom - top),
                 split > 0,
             );
         }
         unsafe {
             InvalidateRect(self.w, null(), 0);
         }
-        occurrences::schedule(self.w, true);
+        occurrences::schedule(self.w, self.resizing.is_none());
     }
 
     pub fn paint(&mut self, dc: HDC) {
@@ -396,6 +502,17 @@ impl App {
             if hilite {
                 fill(dc, r, if dark() { 0x60422a } else { 0xfde9d6 });
             }
+            if c.hover == Some(id) {
+                if id >= TAB_CLOSE || matches!(id, HIDE | SIDEBAR | CLEARRESULTS) {
+                    fill(dc, r, if dark() { 0x363678 } else { 0xdcdcfc });
+                } else {
+                    fill(
+                        dc,
+                        rect(r.left, r.bottom - p(2), r.right - r.left, p(2)),
+                        accent,
+                    );
+                }
+            }
             text(
                 dc,
                 r,
@@ -405,11 +522,28 @@ impl App {
                 true,
             );
         };
-        let split = if self.tabs[self.index].preview {
-            (w - side) / 2
-        } else {
-            0
+        let split = c.split;
+        let grip = |x: i32, which: Divider| {
+            let color = if self.resizing == Some(which) {
+                accent
+            } else {
+                border
+            };
+            fill(dc, rect(x, top, p(6), bottom - top), base);
+            fill(dc, rect(x + p(2), top, p(1).max(1), bottom - top), color);
+            fill(
+                dc,
+                rect(x + p(1), (top + bottom) / 2 - p(17), p(3), p(34)),
+                if self.resizing == Some(which) {
+                    accent
+                } else {
+                    dim
+                },
+            );
         };
+        if split > 0 {
+            grip(w - split, Divider::Preview);
+        }
         let tools = if w >= p(620) && (split == 0 || split >= p(39) * 5) {
             5
         } else {
@@ -527,7 +661,37 @@ impl App {
                 true,
             );
         }
-        if self.mode == 5 {
+        if let Some(op) = &self.naming {
+            let title = match op.id {
+                NEW_FILE => "New file",
+                NEW_FOLDER => "New folder",
+                _ => "Rename",
+            };
+            fill(dc, rect(p(8), p(44), w - p(188), p(28)), page);
+            fill(dc, rect(p(8), p(71), w - p(188), p(1)), accent);
+            text(
+                dc,
+                rect(p(14), p(44), p(90), p(28)),
+                title,
+                dim,
+                c.bold,
+                false,
+            );
+            button(
+                rect(w - p(174), p(44), p(83), p(28)),
+                NAME_OK,
+                if op.id == RENAME { "Rename" } else { "Create" },
+                true,
+                false,
+            );
+            button(
+                rect(w - p(85), p(44), p(78), p(28)),
+                NAME_CANCEL,
+                "Cancel",
+                false,
+                false,
+            );
+        } else if self.mode == 5 {
             let field = (w - p(354)).max(p(70));
             fill(dc, rect(p(8), p(44), field + p(16), p(28)), page);
             fill(dc, rect(p(8), p(71), field + p(16), p(1)), accent);
@@ -562,8 +726,15 @@ impl App {
                 true,
             );
         } else if self.mode != 0 {
-            let field = (w - p(354)).max(p(70));
-            let x = p(26) + field;
+            let field = (w - p(405)).max(p(70));
+            let x = p(77) + field;
+            button(
+                rect(x - p(51), p(44), p(49), p(28)),
+                REGEX,
+                ".*",
+                self.regex,
+                false,
+            );
             let directory = self.mode >= 3;
             for i in 0..if self.mode % 2 == 0 { 2 } else { 1 } {
                 let y = p(44 + 36 * i);
@@ -656,7 +827,7 @@ impl App {
         }
         if self.side {
             fill(dc, rect(0, top, side, bottom - top), page);
-            fill(dc, rect(side - 1, top, 1, bottom - top), border);
+            grip(side - p(6), Divider::Tree);
             fill(dc, rect(0, 0, side - 1, row - 1), page);
             fill(dc, rect(side - 1, 0, 1, row), border);
             let folder = self
@@ -688,6 +859,16 @@ impl App {
             );
         }
         if let Some(res) = &self.results {
+            fill(dc, rect(0, bottom, w, p(1)), border);
+            fill(
+                dc,
+                rect(w / 2 - p(18), bottom + p(1), p(36), p(3)),
+                if self.resizing == Some(Divider::Results) {
+                    accent
+                } else {
+                    dim
+                },
+            );
             let title = format!(
                 "{} matches   ·   {} files eligible for changes   ·   {} skipped{}    —    Double-click a result to open",
                 res.rows.len(),
@@ -733,12 +914,58 @@ impl App {
                 }
             }
         });
+        let hint = c.hover.and_then(|id| {
+            Some(
+                match id {
+                    SAVE => "Save   Ctrl+S",
+                    FIND => "Find   Ctrl+F",
+                    PREVIEW => "Live preview   Ctrl+Shift+V",
+                    FOLDER => "Open folder   Ctrl+Shift+O",
+                    THEME => "Switch theme   Ctrl+Shift+T",
+                    UP => "Browse parent folder",
+                    RELOAD => "Refresh folder",
+                    SIDEBAR => "Hide folder browser   Ctrl+B",
+                    NEW => "New tab   Ctrl+N",
+                    TABLIST => "Show all tabs",
+                    REGEX => "Use regular expressions. Replace groups with $1, $2 or $name.",
+                    WORD => "Match whole words",
+                    CASE => "Match case",
+                    SCOPE => "Switch between file and folder search",
+                    PREV => "Previous match   Shift+F3",
+                    NEXT => "Next match   F3",
+                    HIDE => "Close search   Esc",
+                    CLEARRESULTS => "Close results",
+                    NAME_CANCEL => "Cancel   Esc",
+                    NAME_OK => "Confirm   Enter",
+                    TAB..TAB_CLOSE => {
+                        return self.tabs.get(id - TAB).map(|t| {
+                            t.path
+                                .as_ref()
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_else(|| t.title())
+                        });
+                    }
+                    TAB_CLOSE.. => {
+                        return self
+                            .tabs
+                            .get(id - TAB_CLOSE)
+                            .map(|t| format!("Close {}", t.title()));
+                    }
+                    _ => return None,
+                }
+                .to_string(),
+            )
+        });
         let left = if tab.disk.saving.is_some() {
             "Saving to network...".into()
         } else if tab.disk.offline {
             "File unavailable. Retry with Ctrl+Shift+R".into()
         } else if tab.disk.pending.is_some() {
             "Opening network path...".into()
+        } else if let Some(hint) = hint {
+            hint
+        } else if self.naming.is_some() {
+            self.notice.clone()
         } else if show_matches || self.notice.is_empty() {
             format!("Ln {line}, Col {col}     ·     {summary}")
         } else {
