@@ -104,7 +104,7 @@ Folding follows the language lexer. Plain text has no folding gutter. Enter keep
 
 ### Phase 6 | Performance and recovery
 
-The editor reuses the UTF-8 input buffer, avoids repeatedly resolving all open paths, and caches the visible page during scrolling. Slow folder listings run in the background. Large search previews still verify the original file contents before replacing anything. The editor streams recovery data into a temporary file before rotating the previous checkpoint. A loaded document that becomes unavailable is included in recovery even with **Restore tabs on launch** turned off.
+The editor reuses the UTF-8 input buffer, avoids repeatedly resolving all open paths, and caches the visible page during scrolling. For documents over 2 MiB, syntax colors can take a moment to catch up after a long jump. Slow folder listings run in the background. Large search previews still verify the original file contents before replacing anything. The editor streams recovery data into a temporary file before rotating the previous checkpoint. A loaded document that becomes unavailable is included in recovery even with **Restore tabs on launch** turned off.
 
 Window placement follows the previous monitor when available and stays inside the work area when a display is disconnected. Moving between displays refreshes the control fonts, row heights and margins. Zoom and whitespace changes no longer rebuild every syntax lexer.
 

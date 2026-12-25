@@ -78,8 +78,10 @@ def main():
                 if r["focus"] != "true":
                     raise RuntimeError("Keyboard focus check failed")
                 rows.append(r)
-            medians = [statistics.median(int(r[key]) for r in rows) for key in
-                       ("paint_us", "open_us", "working_set", "private_bytes", "process_us")]
+            metrics = ["paint_us", "open_us", "working_set", "private_bytes", "process_us"]
+            if args.scroll:
+                metrics.append("scroll_us")
+            medians = {key: statistics.median(int(r[key]) for r in rows) for key in metrics}
             print(name, medians, file=sys.stderr)
 
 

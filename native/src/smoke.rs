@@ -836,3 +836,55 @@ fn phase6_large_folder_search_and_theme() {
     drop(app);
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn phase6_distant_jump_styles_in_idle_time() {
+    use std::{fs, time::Duration};
+    let dir =
+        std::env::temp_dir().join(format!("mte-jump-{}-{}", std::process::id(), files::now()));
+    fs::create_dir(&dir).unwrap();
+    let mut app = test_app(&dir);
+    let block = "def example(x):\n    # comment\n    return x + 12\n";
+    let text = block.repeat(70000);
+    app.add(
+        Some(dir.join("large.py")),
+        &text,
+        files::UTF8,
+        String::new(),
+        false,
+    )
+    .unwrap();
+    app.layout();
+    let ed = app.ed();
+    let target = text.len() - block.len();
+    unsafe {
+        render_check::palette(ed);
+        ed.send(SCI_GOTOPOS, target, 0);
+        render_check::palette(ed);
+        assert_eq!(ed.line(), 69999 * 3);
+        assert!(
+            ed.query(SCI_GETENDSTYLED) < target as isize,
+            "Jump blocked on the entire lexer pass"
+        );
+        // Allow the control's real idle timer to complete the visible lines.
+        let start = Instant::now();
+        let mut msg: MSG = zeroed();
+        while ed.query(SCI_GETENDSTYLED) <= target as isize
+            && start.elapsed() < Duration::from_secs(10)
+        {
+            if PeekMessageW(&mut msg, ed.hwnd, 0, 0, PM_REMOVE) != 0 {
+                DispatchMessageW(&msg);
+            } else {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        assert_eq!(
+            ed.send(SCI_GETSTYLEAT, target, 0),
+            5,
+            "Python keyword at destination"
+        );
+        DestroyWindow(app.w);
+    }
+    drop(app);
+    fs::remove_dir_all(dir).unwrap();
+}

@@ -190,6 +190,13 @@ impl Editor {
             Some(i) if text.as_bytes().get(i + 1) != Some(&10) => 1,
             _ => 0,
         };
+        // On large jumps let Scintilla catch up to the viewport during idle time.
+        // SC_IDLESTYLING_TOVISIBLE avoids blocking paint on all intervening lines.
+        self.send(
+            SCI_SETIDLESTYLING,
+            usize::from(text.len() > 2 * 1024 * 1024),
+            0,
+        );
         self.send(SCI_SETEOLMODE, eol, 0);
         self.send(SCI_SETUNDOCOLLECTION, 0, 0);
         self.query(SCI_CLEARALL);
