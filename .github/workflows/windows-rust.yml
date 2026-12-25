@@ -35,12 +35,16 @@ jobs:
       - name: Build the standalone app and installer
         run: .\package.ps1
       - name: Verify icon, version, isolated launch and runtime repair
+        id: standalone
         run: python test_standalone.py
       - name: Verify installer and upgrade in a disposable profile
         run: |
-          $process = Start-Process -FilePath '.\target\dist\MyTextEditor-Setup-x64.exe' -ArgumentList '--verify' -WindowStyle Hidden -Wait -PassThru
+          $diagnostic = Join-Path $env:RUNNER_TEMP 'editor-setup-stderr.txt'
+          $process = Start-Process -FilePath '.\target\dist\MyTextEditor-Setup-x64.exe' -ArgumentList '--verify' -WindowStyle Hidden -Wait -PassThru -RedirectStandardError $diagnostic
+          Get-Content -LiteralPath $diagnostic
           if ($process.ExitCode -ne 0) { throw "Setup verification failed ($($process.ExitCode))" }
       - name: Check startup, rendering, scrolling and 50 tabs
+        if: ${{ !cancelled() && steps.standalone.outcome == 'success' }}
         run: |
           $version = (Get-Item '.\target\dist\MyTextEditor-Setup-x64.exe').VersionInfo.ProductVersion
           python benchmark.py --exe "target/dist/MyTextEditor-$version-x64.exe" --runs 2 --stress --scroll
