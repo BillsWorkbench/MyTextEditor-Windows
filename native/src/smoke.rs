@@ -300,3 +300,196 @@ fn writing_while_typing_keeps_new_edits() {
     drop(app);
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn folder_click_and_editor_tab_bounds() {
+    unsafe {
+        let dir =
+            std::env::temp_dir().join(format!("mte-click-{}-{}", std::process::id(), files::now()));
+        std::fs::create_dir(&dir).unwrap();
+        let folder = dir.join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        let file = dir.join("example.md");
+        std::fs::write(&file, "# Text\n").unwrap();
+        let mut a = test_app(&dir);
+        a.blank().unwrap();
+        a.browse(dir.clone()).unwrap();
+        let click = |a: &mut App, path: &Path| {
+            let i = a.entries.iter().position(|p| p == path).unwrap();
+            let mut r: RECT = zeroed();
+            SendMessageW(a.ui.list, LB_SETCURSEL, i, 0);
+            SendMessageW(a.ui.list, LB_GETITEMRECT, i, (&mut r as *mut RECT) as isize);
+            a.click_file((((r.top + 3) as isize) << 16) | 10).unwrap();
+        };
+        click(&mut a, &folder);
+        assert!(a.tree.expanded.is_empty());
+        assert!(a.active().path.is_none());
+        click(&mut a, &file);
+        assert_eq!(a.active().path.as_ref(), Some(&file));
+        a.blank().unwrap();
+        a.click_file((220 << 16) | 10).unwrap();
+        assert!(a.active().path.is_none());
+        click(&mut a, &file);
+        assert_eq!(a.active().path.as_ref(), Some(&file));
+        assert_eq!(a.tabs.len(), 2);
+        a.command(PREVIEW).unwrap();
+        for width in [980, 566, 1600] {
+            MoveWindow(a.w, 0, 0, chrome::px(a.w, width), 620, 0);
+            a.layout();
+            let dc = GetDC(a.w);
+            a.paint(dc);
+            ReleaseDC(a.w, dc);
+            let mut editor: RECT = zeroed();
+            GetWindowRect(a.ed().hwnd, &mut editor);
+            let mut preview: RECT = zeroed();
+            GetWindowRect(a.preview.unwrap().hwnd, &mut preview);
+            let mut count = 0;
+            for (r, id) in &a.ui.zones {
+                if *id >= TAB || matches!(*id, NEW | TABLIST) {
+                    assert!(
+                        r.left >= editor.left && r.right <= preview.left && r.right > r.left,
+                        "width {width}, id {id}, {}...{} vs {}...{}",
+                        r.left,
+                        r.right,
+                        editor.left,
+                        preview.left
+                    );
+                    count += 1;
+                }
+            }
+            assert!(count >= 3);
+        }
+        DestroyWindow(a.w);
+        drop(a);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+// Exercise native notifications, posted refreshes and the same input dispatch
+// as the running editor, using a private hidden window and a temporary profile.
+#[test]
+fn native_input_and_posted_selection_refresh() {
+    unsafe {
+        let dir = std::env::temp_dir().join(format!(
+            "mte-events-{}-{}",
+            std::process::id(),
+            files::now()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("test.py");
+        std::fs::write(&file, "alpha = alpha + alpha\n").unwrap();
+        let name = wide("MyTextEditor.Test.Input");
+        let mut wc: WNDCLASSW = zeroed();
+        wc.hInstance = GetModuleHandleW(null());
+        wc.lpfnWndProc = Some(window);
+        wc.lpszClassName = name.as_ptr();
+        assert_ne!(RegisterClassW(&wc), 0);
+        let w = CreateWindowExW(
+            0,
+            name.as_ptr(),
+            null(),
+            WS_POPUP | WS_CLIPCHILDREN,
+            0,
+            0,
+            900,
+            500,
+            null_mut(),
+            null_mut(),
+            wc.hInstance,
+            null(),
+        );
+        assert!(!w.is_null());
+        let mut a = App::new(
+            w,
+            Store::new(dir.clone(), false).unwrap(),
+            false,
+            Instant::now(),
+        )
+        .unwrap();
+        a.blank().unwrap();
+        a.browse(dir.clone()).unwrap();
+        let list = a.ui.list;
+        let row = a.entries.iter().position(|p| p == &file).unwrap();
+        let mut r: RECT = zeroed();
+        SendMessageW(list, LB_GETITEMRECT, row, (&mut r as *mut RECT) as isize);
+        APP.with_borrow_mut(|slot| *slot = Some(a));
+        let drain = || {
+            let mut m: MSG = zeroed();
+            let mut n = 0;
+            while PeekMessageW(&mut m, w, occurrences::REFRESH, EDITED, PM_REMOVE) != 0 {
+                DispatchMessageW(&m);
+                n += 1;
+                assert!(n < 20, "Repeated refresh");
+            }
+        };
+        let input = |hwnd, message, w_param, l_param| {
+            let mut m: MSG = zeroed();
+            m.hwnd = hwnd;
+            m.message = message;
+            m.wParam = w_param;
+            m.lParam = l_param;
+            dispatch_input(w, list, &m).unwrap();
+            drain();
+        };
+        drain();
+        let row_pt = (((r.top + 4) as isize) << 16) | 10;
+        input(list, WM_LBUTTONDOWN, 1, row_pt);
+        input(list, WM_LBUTTONUP, 0, row_pt);
+        let ed = APP.with_borrow(|slot| {
+            let a = slot.as_ref().unwrap();
+            assert_eq!(a.active().path.as_ref(), Some(&file));
+            a.ed()
+        });
+        let point = ed.send(SCI_POINTXFROMPOSITION, 0, 2)
+            | ((ed.send(SCI_POINTYFROMPOSITION, 0, 2) + 5) << 16);
+        // Simulate a native modal loop consuming a refresh while an app command is running.
+        APP.with_borrow_mut(|_| {
+            occurrences::schedule(w, false);
+            drain();
+        });
+        for _ in 0..2 {
+            input(ed.hwnd, WM_LBUTTONDOWN, 1, point);
+            input(ed.hwnd, WM_LBUTTONUP, 0, point);
+        }
+        assert_eq!(occurrences::label(ed).as_deref(), Some("3 matches"));
+        assert_ne!(ed.send(SCI_INDICATORVALUEAT, 8, 8), 0);
+        assert_ne!(ed.send(SCI_INDICATORVALUEAT, 8, 16), 0);
+        // Verify gold is actually painted in the second word's rectangle.
+        let dc = CreateCompatibleDC(null_mut());
+        let screen = GetDC(w);
+        let bitmap = CreateCompatibleBitmap(screen, 900, 500);
+        ReleaseDC(w, screen);
+        let prev = SelectObject(dc, bitmap);
+        SendMessageW(ed.hwnd, WM_PRINTCLIENT, dc as usize, PRF_CLIENT as isize);
+        let left = ed.send(SCI_POINTXFROMPOSITION, 0, 8) as i32;
+        let right = ed.send(SCI_POINTXFROMPOSITION, 0, 13) as i32;
+        let gold = (left..right).any(|x| {
+            (0..ed.query(SCI_TEXTHEIGHT) as i32).any(|y| {
+                let pixel = GetPixel(dc, x, y);
+                (pixel & 255) > 220 && ((pixel >> 8) & 255) > 135 && ((pixel >> 16) & 255) < 170
+            })
+        });
+        SelectObject(dc, prev);
+        DeleteObject(bitmap);
+        DeleteDC(dc);
+        assert!(gold, "Expected gold highlight on the other word");
+        input(ed.hwnd, WM_LBUTTONDOWN, 1, point + 100);
+        input(ed.hwnd, WM_LBUTTONUP, 0, point + 100);
+        assert_eq!(ed.send(SCI_INDICATORVALUEAT, 8, 8), 0);
+        ed.select(0, 0);
+        input(ed.hwnd, WM_CHAR, b'"' as usize, 0);
+        assert_eq!(ed.query(SCI_GETCURRENTPOS), 1);
+        assert_eq!(
+            occurrences::label(ed).as_deref(),
+            Some("Match at Ln 1, Col 2")
+        );
+        input(ed.hwnd, WM_CHAR, b'x' as usize, 0);
+        input(ed.hwnd, WM_CHAR, b'"' as usize, 0);
+        assert!(ed.text().unwrap().starts_with("\"x\"alpha"));
+        assert_eq!(ed.query(SCI_GETCURRENTPOS), 3);
+        APP.with_borrow_mut(|slot| slot.take());
+        DestroyWindow(w);
+        UnregisterClassW(name.as_ptr(), wc.hInstance);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

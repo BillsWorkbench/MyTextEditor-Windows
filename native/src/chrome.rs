@@ -336,7 +336,7 @@ impl App {
         c.bottom = bottom;
         place(
             c.list,
-            rect(p(6), top + p(36), side - p(12), bottom - top - p(36)),
+            rect(p(6), top, side - p(12), bottom - top),
             self.side,
         );
         place(
@@ -405,7 +405,16 @@ impl App {
                 true,
             );
         };
-        let tools = if w >= p(620) { 5 } else { 2 };
+        let split = if self.tabs[self.index].preview {
+            (w - side) / 2
+        } else {
+            0
+        };
+        let tools = if w >= p(620) && (split == 0 || split >= p(39) * 5) {
+            5
+        } else {
+            2
+        };
         let right = w - tools * p(39);
         for (i, (id, glyph, on)) in [
             (SAVE, "\u{e74e}", false),
@@ -426,8 +435,22 @@ impl App {
                 true,
             );
         }
-        let overflow = self.tabs.len() as i32 * p(115) > right - p(44);
-        let maxw = right - p(if overflow { 82 } else { 44 });
+        let tab_space = right.min(w - split) - side;
+        if split > 0 {
+            fill(dc, rect(w - split, 0, 1, row), border);
+            if right - (w - split) >= p(86) {
+                text(
+                    dc,
+                    rect(w - split + p(12), 0, p(74), row),
+                    "Preview",
+                    dim,
+                    c.regular,
+                    false,
+                );
+            }
+        }
+        let overflow = self.tabs.len() > 1 && self.tabs.len() as i32 * p(115) > tab_space - p(44);
+        let maxw = (tab_space - p(if overflow { 82 } else { 44 })).max(p(48));
         let capacity = (maxw / p(115)).max(1) as usize;
         // Reserve room for pinned tabs while keeping the active tab in view.
         let keep = self
@@ -439,7 +462,7 @@ impl App {
         let start = keep + (self.index + 1).saturating_sub(capacity);
         let visible = (0..keep).chain(start..self.tabs.len()).take(capacity);
         let tw = (maxw / (self.tabs.len().min(capacity) as i32)).min(p(204));
-        let mut x = p(4);
+        let mut x = side + p(4);
         for i in visible {
             let t = &self.tabs[i];
             let selected = i == self.index;
@@ -634,28 +657,30 @@ impl App {
         if self.side {
             fill(dc, rect(0, top, side, bottom - top), page);
             fill(dc, rect(side - 1, top, 1, bottom - top), border);
+            fill(dc, rect(0, 0, side - 1, row - 1), page);
+            fill(dc, rect(side - 1, 0, 1, row), border);
             let folder = self
                 .folder
                 .as_deref()
                 .map(files::name)
                 .unwrap_or_else(|| "Open folder".into());
-            button(rect(p(3), top, p(30), p(34)), UP, "\u{e74a}", false, true);
+            button(rect(p(3), p(3), p(30), p(34)), UP, "\u{e74a}", false, true);
             button(
-                rect(p(34), top, side - p(100), p(34)),
+                rect(p(34), p(3), side - p(100), p(34)),
                 FOLDER,
                 &folder,
                 false,
                 false,
             );
             button(
-                rect(side - p(66), top, p(32), p(34)),
+                rect(side - p(66), p(3), p(32), p(34)),
                 RELOAD,
                 "\u{e72c}",
                 false,
                 true,
             );
             button(
-                rect(side - p(34), top, p(32), p(34)),
+                rect(side - p(34), p(3), p(32), p(34)),
                 SIDEBAR,
                 "\u{e711}",
                 false,
@@ -696,7 +721,9 @@ impl App {
         let line = ed.send(SCI_LINEFROMPOSITION, pos, 0) + 1;
         let col = ed.send(SCI_GETCOLUMN, pos, 0) + 1;
         let count = ed.query(SCI_GETSELECTIONS);
-        let summary = occurrences::label().unwrap_or_else(|| {
+        let matches = occurrences::label(ed);
+        let show_matches = matches.is_some();
+        let summary = matches.unwrap_or_else(|| {
             if count > 1 {
                 format!("{count} selections")
             } else {
@@ -712,7 +739,7 @@ impl App {
             "File unavailable. Retry with Ctrl+Shift+R".into()
         } else if tab.disk.pending.is_some() {
             "Opening network path...".into()
-        } else if self.notice.is_empty() {
+        } else if show_matches || self.notice.is_empty() {
             format!("Ln {line}, Col {col}     ·     {summary}")
         } else {
             self.notice.clone()

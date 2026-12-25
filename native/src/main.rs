@@ -393,13 +393,20 @@ impl App {
                 }
                 WM_COMMAND => {
                     let id = wp & 0xffff;
-                    if lp == 0 || (matches!(id, LIST | RESULTS) && wp >> 16 == LBN_DBLCLK as usize)
-                    {
+                    if lp == 0 || (id == RESULTS && wp >> 16 == LBN_DBLCLK as usize) {
                         self.command(id)?;
+                    } else if id == LIST && wp >> 16 == LBN_DBLCLK as usize {
+                        let row = SendMessageW(self.ui.list, LB_GETCURSEL, 0, 0) as usize;
+                        if self
+                            .entries
+                            .get(row)
+                            .is_some_and(|p| self.tree.dirs.contains(p))
+                        {
+                            self.command(LIST)?;
+                        }
                     }
                 }
                 EDITED => {
-                    CHANGED.set(false);
                     self.notice.clear();
                     self.preview_later();
                     self.snapshot_later();
@@ -415,11 +422,6 @@ impl App {
                                 if self.bench {
                                     PostMessageW(w, MEASURE, 0, 0);
                                 }
-                            }
-                            SCN_UPDATEUI => {
-                                occurrences::schedule(w, false);
-                                ed.resize_margin();
-                                ed.show_braces();
                             }
                             _ => {}
                         }
@@ -502,16 +504,29 @@ unsafe extern "system" fn window(w: HWND, msg: u32, wp: usize, lp: isize) -> isi
         }
         // Scintilla may notify synchronously from an edit command. Queue work until
         // the outer command releases its mutable borrow of the workspace.
-        if msg == WM_NOTIFY
-            && lp != 0
-            && (*(lp as *const NMHDR)).hwndFrom == ACTIVE.get()
-            && (*(lp as *const NMHDR)).code == SCN_MODIFIED
-        {
-            occurrences::schedule(w, true);
-            if !CHANGED.replace(true) {
-                PostMessageW(w, EDITED, 0, 0);
+        if msg == WM_NOTIFY && lp != 0 && (*(lp as *const NMHDR)).hwndFrom == ACTIVE.get() {
+            match (*(lp as *const NMHDR)).code {
+                SCN_MODIFIED => {
+                    occurrences::schedule(w, true);
+                    if !CHANGED.replace(true) {
+                        PostMessageW(w, EDITED, 0, 0);
+                    }
+                    return 0;
+                }
+                SCN_UPDATEUI | SCN_DOUBLECLICK => {
+                    occurrences::schedule(w, false);
+                    return 0;
+                }
+                _ => {}
             }
-            return 0;
+        }
+        // A modal dialog can pump posted messages while APP is still borrowed.
+        // Never leave future edit or selection notifications permanently blocked.
+        if msg == occurrences::REFRESH {
+            occurrences::dequeued();
+        }
+        if msg == EDITED {
+            CHANGED.set(false);
         }
         let r = APP.with(|app| {
             let Ok(mut slot) = app.try_borrow_mut() else {
@@ -626,6 +641,7 @@ unsafe fn run(start: Instant, bench: bool, paths: Vec<PathBuf>) -> Res<()> {
         ShowWindow(w, show);
         SetFocus(ed.hwnd);
         UpdateWindow(w);
+        let list = APP.with_borrow(|slot| slot.as_ref().unwrap().ui.list);
         let mut m: MSG = zeroed();
         loop {
             let result = GetMessageW(&mut m, null_mut(), 0, 0);
@@ -635,23 +651,43 @@ unsafe fn run(start: Instant, bench: bool, paths: Vec<PathBuf>) -> Res<()> {
             if result < 0 {
                 return Err("Message loop failed".into());
             }
-            if m.message == WM_KEYDOWN {
-                let handled =
-                    APP.with_borrow_mut(|a| a.as_mut().unwrap().key(m.wParam as u16, m.hwnd));
-                match handled {
-                    Ok(true) => continue,
-                    Err(e) => {
-                        error(w, &e);
-                        continue;
-                    }
-                    _ => {}
-                }
+            if let Err(e) = dispatch_input(w, list, &m) {
+                error(w, &e);
             }
-            TranslateMessage(&m);
-            DispatchMessageW(&m);
         }
         APP.with(|s| s.borrow_mut().take());
         CoUninitialize();
+        Ok(())
+    }
+}
+
+unsafe fn dispatch_input(w: HWND, list: HWND, m: &MSG) -> Res<()> {
+    unsafe {
+        if m.message == WM_KEYDOWN
+            && APP.with_borrow_mut(|slot| slot.as_mut().unwrap().key(m.wParam as u16, m.hwnd))?
+        {
+            return Ok(());
+        }
+        if m.message == WM_CHAR
+            && m.hwnd == ACTIVE.get()
+            && APP.with_borrow(|slot| {
+                let a = slot.as_ref().unwrap();
+                a.ed().type_pair(m.wParam, a.active().path.as_deref())
+            })
+        {
+            occurrences::schedule(w, false);
+            return Ok(());
+        }
+        TranslateMessage(m);
+        DispatchMessageW(m);
+        // Read the final native selection after the control processes the mouse.
+        if m.message == WM_LBUTTONUP {
+            if m.hwnd == ACTIVE.get() {
+                occurrences::schedule(w, false);
+            } else if m.hwnd == list {
+                APP.with_borrow_mut(|slot| slot.as_mut().unwrap().click_file(m.lParam))?;
+            }
+        }
         Ok(())
     }
 }

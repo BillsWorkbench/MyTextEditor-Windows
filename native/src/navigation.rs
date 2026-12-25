@@ -138,6 +138,35 @@ impl App {
             self.tree.loading = None;
         }
     }
+    // A native list box also changes selection on keyboard navigation and
+    // when clicking the blank space below the last item. Only open actual rows.
+    pub fn click_file(&mut self, lp: LPARAM) -> Res<()> {
+        unsafe {
+            let list = self.ui.list;
+            let i = SendMessageW(list, LB_GETCURSEL, 0, 0) as usize;
+            let Some(path) = self.entries.get(i) else {
+                return Ok(());
+            };
+            if self.tree.dirs.contains(path) {
+                return Ok(());
+            }
+            let pt = POINT {
+                x: lp as i16 as i32,
+                y: (lp >> 16) as i16 as i32,
+            };
+            let mut bounds: RECT = zeroed();
+            let mut row: RECT = zeroed();
+            if GetClientRect(list, &mut bounds) != 0
+                && PtInRect(&bounds, pt) != 0
+                && SendMessageW(list, LB_GETITEMRECT, i, (&mut row as *mut RECT) as isize)
+                    != LB_ERR as isize
+                && PtInRect(&row, pt) != 0
+            {
+                self.command(LIST)?;
+            }
+        }
+        Ok(())
+    }
     pub fn open_row(&mut self, i: usize) -> Res<()> {
         if let Some(path) = self.entries.get(i).cloned() {
             if self.tree.dirs.contains(&path) {

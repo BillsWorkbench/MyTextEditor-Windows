@@ -1,6 +1,6 @@
 # MyTextEditor for Windows
 
-> **Rust branch** | [MyTextEditor 0.4.1 for Windows x64](native/README.md) includes pinned tabs, draft recovery, code folding, folder search, previews and File Explorer integration. See the guide for build instructions and shortcuts.
+> **Rust branch** | [MyTextEditor 0.4.2 for Windows x64](native/README.md) includes pinned tabs, draft recovery, code folding, folder search, previews and File Explorer integration. See the guide for build instructions and shortcuts.
 
 ## Original WinUI project
 

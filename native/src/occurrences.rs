@@ -7,6 +7,7 @@ pub const SCAN_TIMER: usize = 72;
 pub const REFRESH: u32 = WM_APP + 2;
 thread_local! {
     static MATCHES: RefCell<Matches> = RefCell::default();
+    static MATE: Cell<Option<usize>> = const { Cell::new(None) };
     static DIRTY: Cell<bool> = const { Cell::new(false) };
     static PENDING: Cell<bool> = const { Cell::new(false) };
 }
@@ -16,8 +17,8 @@ pub fn configure(ed: Editor) {
     ed.send(SCI_INDICSETSTYLE, INDICATOR, 8); // INDIC_STRAIGHTBOX
     ed.send(SCI_INDICSETFORE, INDICATOR, 0x00baff);
     ed.send(SCI_INDICSETUNDER, INDICATOR, 1);
-    ed.send(SCI_INDICSETALPHA, INDICATOR, 85);
-    ed.send(SCI_INDICSETOUTLINEALPHA, INDICATOR, 190);
+    ed.send(SCI_INDICSETALPHA, INDICATOR, 120);
+    ed.send(SCI_INDICSETOUTLINEALPHA, INDICATOR, 235);
 }
 
 #[repr(C)]
@@ -35,26 +36,21 @@ struct Query {
 
 impl Query {
     fn read(ed: Editor, start: isize, end: isize) -> Option<Self> {
-        // Skip multiline, rectangular and very long selections (including Select All).
-        if !(1..=4096).contains(&(end - start))
-            || ed.query(SCI_GETSELECTIONMODE) != 0
-            || ed.send(SCI_LINEFROMPOSITION, start as usize, 0)
-                != ed.send(SCI_LINEFROMPOSITION, end as usize, 0)
-        {
+        // Bound the work for Select All. A stream selection may span lines.
+        if !(1..=65536).contains(&(end - start)) || ed.query(SCI_GETSELECTIONMODE) != 0 {
             return None;
         }
-        let len = ed.query(SCI_GETSELTEXT);
-        if len != end - start {
+        let mut text = ed.range(start as usize, end as usize);
+        if text.len() != (end - start) as usize {
             return None;
         }
-        // Scintilla returns the byte count excluding the terminator it writes.
-        let mut text = vec![0u8; len as usize + 1];
-        ed.send(SCI_GETSELTEXT, 0, text.as_mut_ptr() as isize);
+        text.push(0);
         let value = std::str::from_utf8(&text[..text.len() - 1]).ok()?;
         if value.trim().is_empty() || value.contains('\0') {
             return None;
         }
-        let word = ed.send(SCI_ISRANGEWORD, start as usize, end) != 0;
+        let word = ed.send(SCI_ISRANGEWORD, start as usize, end) != 0
+            && ed.send(SCI_WORDENDPOSITION, start as usize, 1) == end;
         Some(Self {
             text,
             flags: if word { 6 } else { 4 },
@@ -185,11 +181,19 @@ impl Matches {
                 pos = pos.max(left - q.len());
                 end = end.min(right + q.len());
             }
+            // Include a selection crossing the top edge or extending beyond
+            // this line. Each subsequent row searches only its own starts.
+            if display == first && q.text.iter().any(|c| matches!(c, b'\n' | b'\r')) {
+                pos = (pos - q.len() + 1).max(0);
+            }
+            let limit = (end + q.len() - 1).min(self.length);
             while pos < end {
-                let Some(found) = q.find(ed, pos, end) else {
+                let Some(found) = q.find(ed, pos, limit) else {
                     break;
                 };
-                if self.selection.map(|s| s.0) != Some(found) {
+                // Keep the mate's green brace style visible through the gold boxes.
+                if self.selection.map(|s| s.0) != Some(found) && MATE.get() != Some(found as usize)
+                {
                     ed.send(SCI_INDICATORFILLRANGE, found as usize, q.len());
                 }
                 pos = found + q.len();
@@ -305,7 +309,12 @@ impl Track {
 pub fn width(w: HWND) -> i32 {
     unsafe { (14 * GetDpiForWindow(w) as i32 / 96).max(10) }
 }
-pub fn label() -> Option<String> {
+pub fn label(ed: Editor) -> Option<String> {
+    if let Some(at) = MATE.get().filter(|_| !DIRTY.get()) {
+        let line = ed.send(SCI_LINEFROMPOSITION, at, 0) + 1;
+        let col = ed.send(SCI_GETCOLUMN, at, 0) + 1;
+        return Some(format!("Match at Ln {line}, Col {col}"));
+    }
     MATCHES.with_borrow(|m| m.label())
 }
 pub fn schedule(w: HWND, dirty: bool) {
@@ -314,14 +323,21 @@ pub fn schedule(w: HWND, dirty: bool) {
     }
     if !PENDING.replace(true) {
         unsafe {
-            PostMessageW(w, REFRESH, 0, 0);
+            if PostMessageW(w, REFRESH, 0, 0) == 0 {
+                PENDING.set(false);
+            }
         }
     }
 }
 
+pub fn dequeued() {
+    PENDING.set(false);
+}
+
 pub fn refresh(w: HWND, ed: Editor, timer: bool) {
     if !timer {
-        PENDING.set(false);
+        ed.resize_margin();
+        MATE.set(ed.show_braces());
     }
     let dirty = DIRTY.replace(false);
     let (changed, more) = MATCHES.with_borrow_mut(|m| {
@@ -438,6 +454,95 @@ mod tests {
         });
     }
 
+    #[test]
+    fn native_double_click_and_drag_selection() {
+        editor_test(|ed| unsafe {
+            ed.initial_text("alpha + alpha\nbeta\nalpha\nbeta").unwrap();
+            let x = ed.send(SCI_POINTXFROMPOSITION, 0, 2);
+            let y = ed.send(SCI_POINTYFROMPOSITION, 0, 2) + 5;
+            let point = x | (y << 16);
+            // Scintilla tracks two button presses itself without CS_DBLCLKS.
+            for msg in [WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDOWN, WM_LBUTTONUP] {
+                SendMessageW(ed.hwnd, msg, usize::from(msg != WM_LBUTTONUP), point);
+            }
+            assert_eq!(
+                (
+                    ed.query(SCI_GETSELECTIONSTART),
+                    ed.query(SCI_GETSELECTIONEND)
+                ),
+                (0, 5)
+            );
+            let mut m = Matches::default();
+            assert!(m.select(ed, true));
+            while m.scan(ed) {}
+            m.highlight(ed);
+            assert_eq!(m.label().as_deref(), Some("3 matches"));
+            assert_ne!(ed.send(SCI_INDICATORVALUEAT, INDICATOR, 8), 0);
+            ed.select(8, 18);
+            assert!(m.select(ed, false));
+            while m.scan(ed) {}
+            m.highlight(ed);
+            assert_eq!(m.label().as_deref(), Some("2 matches"));
+            assert_ne!(ed.send(SCI_INDICATORVALUEAT, INDICATOR, 19), 0);
+            assert_eq!(ed.query(SCI_GETSELECTIONS), 1);
+            let phrase = scan(ed, "a + b\nxa + by", 0, 5);
+            assert_eq!(phrase.hits.len(), 2);
+        });
+    }
+
+    #[test]
+    fn pair_input_matching_and_undo() {
+        editor_test(|ed| {
+            let type_char = |c: u8| ed.type_pair(c as usize, Some(Path::new("unknown.xyz")));
+            for pair in ["()", "[]", "{}", "<>", "\"\"", "''"] {
+                ed.initial_text("").unwrap();
+                let bytes = pair.as_bytes();
+                assert!(type_char(bytes[0]));
+                assert_eq!(ed.text().unwrap(), pair);
+                assert_eq!(ed.query(SCI_GETCURRENTPOS), 1);
+                assert_eq!(ed.braces(), Some((0, 1)), "{pair}");
+                assert!(type_char(bytes[1]));
+                assert_eq!(ed.text().unwrap(), pair);
+                assert_eq!(ed.query(SCI_GETCURRENTPOS), 2);
+                assert_eq!(ed.braces(), Some((1, 0)));
+                ed.select(0, 1);
+                assert_eq!(ed.braces(), Some((0, 1)));
+                ed.select(2, 1);
+                assert_eq!(ed.braces(), Some((1, 0)));
+                ed.query(SCI_UNDO);
+                assert_eq!(ed.text().unwrap(), "");
+            }
+            for file in ["note.txt", "a.Md", "b.TXT"] {
+                assert!(!ed.type_pair(b'"' as usize, Some(Path::new(file))));
+                assert!(!ed.type_pair(b'(' as usize, Some(Path::new(file))));
+            }
+            assert!(ed.type_pair(b'{' as usize, None));
+            ed.initial_text("a a").unwrap();
+            ed.select(0, 1);
+            ed.select_matches();
+            assert!(type_char(b'['));
+            assert_eq!(ed.text().unwrap(), "[a] [a]");
+            assert_eq!(ed.query(SCI_GETSELECTIONS), 2);
+            assert_eq!(ed.send(SCI_GETSELECTIONNSTART, 1, 0), 5);
+            ed.query(SCI_UNDO);
+            assert_eq!(ed.text().unwrap(), "a a");
+            ed.initial_text("\"a\\\"b\" + \"c\"").unwrap();
+            ed.select(1, 1);
+            assert_eq!(ed.braces(), Some((0, 5)));
+            ed.select(3, 3);
+            assert!(!type_char(b'"'));
+            ed.select(10, 10);
+            assert_eq!(ed.braces(), Some((9, 11)));
+            ed.initial_text("\"a\nb\"").unwrap();
+            ed.select(1, 1);
+            assert_eq!(ed.braces(), Some((0, 4)));
+            ed.select(5, 5);
+            assert_eq!(ed.braces(), Some((4, 0)));
+            ed.initial_text("((value))").unwrap();
+            ed.select(0, 1);
+            assert_eq!(ed.braces(), Some((0, 8)));
+        });
+    }
     #[test]
     fn adjacent_markers_and_same_line_cycle() {
         editor_test(|ed| {
