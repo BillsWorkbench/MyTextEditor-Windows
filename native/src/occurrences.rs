@@ -232,8 +232,17 @@ impl Track {
             let mut client: RECT = zeroed();
             GetClientRect(w, &mut rect);
             GetClientRect(ed.hwnd, &mut client);
-            rect.left = (rect.right - width(w)).max(0);
-            rect.bottom = client.bottom;
+            let mut edge: RECT = zeroed();
+            GetWindowRect(ed.hwnd, &mut edge);
+            let mut pt = POINT {
+                x: edge.right,
+                y: edge.top,
+            };
+            ScreenToClient(w, &mut pt);
+            rect.left = pt.x;
+            rect.right = pt.x + width(w);
+            rect.top = pt.y;
+            rect.bottom = pt.y + client.bottom;
             Self {
                 rect,
                 radius: (width(w) / 7).max(1),
@@ -242,7 +251,10 @@ impl Track {
     }
     fn y(self, line: isize, lines: isize) -> i32 {
         let pad = self.radius + 2;
-        pad + (line * (self.rect.bottom - 2 * pad).max(0) as isize / (lines - 1).max(1)) as i32
+        self.rect.top
+            + pad
+            + (line * (self.rect.bottom - self.rect.top - 2 * pad).max(0) as isize
+                / (lines - 1).max(1)) as i32
     }
     unsafe fn draw(self, dc: HDC, bottom: i32, m: &Matches) {
         unsafe {
@@ -253,7 +265,7 @@ impl Track {
             // WS_CLIPCHILDREN clips the status bar below this strip.
             let mut rect = self.rect;
             rect.bottom = bottom;
-            fill(rect, 0xf8f5f2);
+            fill(rect, if crate::dark() { 0x302820 } else { 0xf8f5f2 });
             rect.left += 1;
             rect.right -= 1;
             let mut i = 0;
@@ -321,13 +333,10 @@ pub fn refresh(w: HWND, ed: Editor, timer: bool) {
     }
 }
 
-pub fn paint(w: HWND, ed: Editor) {
+pub fn paint(w: HWND, ed: Editor, dc: HDC) {
     unsafe {
-        let mut ps: PAINTSTRUCT = zeroed();
-        let dc = BeginPaint(w, &mut ps);
         let track = Track::new(w, ed);
-        MATCHES.with_borrow(|m| track.draw(dc, ps.rcPaint.bottom, m));
-        EndPaint(w, &ps);
+        MATCHES.with_borrow(|m| track.draw(dc, track.rect.bottom, m));
     }
 }
 
@@ -335,7 +344,7 @@ pub fn point(w: HWND, ed: Editor, p: POINT, jump: bool) -> bool {
     let track = Track::new(w, ed);
     if p.x < track.rect.left
         || p.x >= track.rect.right
-        || p.y < 0
+        || p.y < track.rect.top
         || p.y >= track.rect.bottom
         || DIRTY.get()
     {

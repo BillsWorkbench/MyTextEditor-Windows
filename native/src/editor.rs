@@ -2,7 +2,6 @@ use super::wide;
 use crate::messages::*;
 use std::{
     ffi::{CString, c_void},
-    path::Path,
     ptr::null_mut,
 };
 use windows_sys::Win32::{Foundation::HWND, System::LibraryLoader::*, UI::WindowsAndMessaging::*};
@@ -14,43 +13,10 @@ pub struct Editor {
     pub hwnd: HWND,
     create_lexer: CreateLexer,
 }
-pub struct Document {
-    pub text: CString,
-    pub python: bool,
-    pub eol: usize,
-}
-
-impl Document {
-    pub fn read(path: &Path) -> Result<Self, String> {
-        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-        Self::parse(
-            bytes,
-            path.extension()
-                .is_some_and(|x| x.eq_ignore_ascii_case("py") || x.eq_ignore_ascii_case("pyw")),
-        )
-    }
-    fn parse(mut bytes: Vec<u8>, python: bool) -> Result<Self, String> {
-        if bytes.starts_with(&[0xef, 0xbb, 0xbf]) {
-            bytes.drain(..3);
-        }
-        std::str::from_utf8(&bytes).map_err(|_| "This prototype opens UTF-8 text only.")?;
-        let eol = match bytes.iter().position(|&b| b == 10 || b == 13) {
-            Some(i) if bytes[i] == 10 => 2,
-            Some(i) if bytes.get(i + 1) != Some(&10) => 1,
-            _ => 0,
-        };
-        Ok(Self {
-            text: CString::new(bytes).map_err(|_| "Binary data or embedded NUL")?,
-            python,
-            eol,
-        })
-    }
-}
-
 impl Editor {
     pub unsafe fn new(parent: HWND) -> Result<Self, String> {
         #[cfg(test)]
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/release");
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/release");
         #[cfg(not(test))]
         let dir = std::env::current_exe()
             .map_err(|e| e.to_string())?
@@ -120,19 +86,6 @@ impl Editor {
         ed.send(SCI_SETUSETABS, 0, 0);
         // Style the viewport during paint. Never force a full-document colourise.
         ed.send(SCI_SETIDLESTYLING, 0, 0);
-        // Scintilla style numbers from Lexilla's SciLexer.h. Colors are COLORREF (BGR).
-        for (styles, color) in [
-            (&[1usize, 12][..], 0x376f23),
-            (&[2], 0x926700),
-            (&[3, 4, 6, 7, 13, 16, 17, 18, 19], 0x2739a4),
-            (&[5, 14], 0x992485),
-            (&[8, 9, 15], 0xa25700),
-        ] {
-            for &style in styles {
-                ed.send(SCI_STYLESETFORE, style, color);
-            }
-        }
-        ed.send(SCI_STYLESETBOLD, 5, 1);
         ed.resize_margin();
         Ok(ed)
     }
@@ -149,28 +102,13 @@ impl Editor {
             self.send(SCI_SETMARGINWIDTHN, 0, width);
         }
     }
-    pub fn load(self, doc: &Document) -> Result<(), String> {
-        let name = if doc.python { c"python" } else { c"null" };
+    pub fn set_lexer(self, name: &str) -> Result<(), String> {
+        let name = CString::new(name).map_err(|e| e.to_string())?;
         let lex = unsafe { (self.create_lexer)(name.as_ptr().cast()) };
         if lex.is_null() {
-            return Err("Lexilla could not create the lexer".into());
+            return Err("Lexer not available".into());
         }
-        // Scintilla assumes ownership. Strings are copied synchronously.
         self.send(SCI_SETILEXER, 0, lex as isize);
-        if doc.python {
-            self.send(SCI_SETKEYWORDS,0,c"False None True and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield match case".as_ptr() as isize);
-        }
-        self.send(SCI_SETEOLMODE, doc.eol, 0);
-        self.send(SCI_SETUNDOCOLLECTION, 0, 0);
-        self.send(SCI_SETTEXT, 0, doc.text.as_ptr() as isize);
-        self.send(SCI_SETUNDOCOLLECTION, 1, 0);
-        self.send(SCI_EMPTYUNDOBUFFER, 0, 0);
-        self.send(SCI_SETSAVEPOINT, 0, 0);
-        self.send(SCI_GOTOPOS, 0, 0);
-        self.resize_margin();
-        if self.query(SCI_GETLENGTH) as usize != doc.text.as_bytes().len() {
-            return Err("Incomplete document load".into());
-        }
         Ok(())
     }
     pub fn select_matches(self) {
@@ -194,25 +132,6 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn preserves_utf8() {
-        let d = Document::parse("\u{feff}café🐍\r\n".as_bytes().to_vec(), true).unwrap();
-        assert_eq!(d.text.to_bytes(), "café🐍\r\n".as_bytes());
-        assert_eq!(d.eol, 0);
-    }
-    #[test]
-    fn refuses_binary() {
-        for b in [vec![65, 0, 66], vec![255]] {
-            assert!(Document::parse(b, true).is_err())
-        }
-    }
-    #[test]
-    fn endings() {
-        for (s, n) in [("a\nb", 2), ("a\rb", 1), ("", 0)] {
-            assert_eq!(Document::parse(s.into(), false).unwrap().eol, n)
-        }
-    }
-
     // Exercise the same match handler the Win32 keyboard loop dispatches.
     // No system input or desktop window is necessary.
     #[test]
@@ -235,16 +154,15 @@ mod tests {
             assert!(!parent.is_null());
             let ed = Editor::new(parent).unwrap();
             let text = "def alpha():\n    alpha() # Alpha alphabet\n    alpha()\n";
-            let doc = Document::parse(text.into(), true).unwrap();
-            ed.load(&doc).unwrap();
+            ed.syntax("Python", false).unwrap();
+            ed.initial_text(text).unwrap();
             ed.send(SCI_GOTOPOS, 5, 0);
             ed.select_matches();
             assert_eq!(ed.query(SCI_GETSELECTIONS), 3);
             ed.send(SCI_SETSEL, 4, 9);
             ed.select_matches();
             assert_eq!(ed.query(SCI_GETSELECTIONS), 3);
-            ed.load(&Document::parse(b"plain".to_vec(), false).unwrap())
-                .unwrap();
+            ed.initial_text("plain").unwrap();
             assert_eq!(ed.query(SCI_GETSELECTIONS), 1);
             assert_eq!(ed.query(SCI_GETLENGTH), 5);
             assert_eq!(ed.query(SCI_GETMODIFY), 0);

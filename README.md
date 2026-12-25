@@ -1,5 +1,9 @@
 # MyTextEditor for Windows
 
+> **Rust branch** | [MyTextEditor 0.3.0 for Windows x64](native/README.md) includes tabs, draft recovery, folder search, previews, themes and packaging. See the guide for build instructions and shortcuts.
+
+## Original WinUI project
+
 Native WinUI 3 counterpart to [MyTextEditor for macOS](https://github.com/BillsWorkbench/MyTextEditor).
 
 ## Milestone 3 development build

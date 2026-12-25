@@ -1,0 +1,430 @@
+use super::*;
+use serde_json::{Value, json};
+use std::{fs, path::PathBuf};
+
+pub struct Tab {
+    pub ed: Editor,
+    pub path: Option<PathBuf>,
+    pub encoding: String,
+    pub hash: String,
+    pub forced: bool,
+    pub lang: &'static str,
+    pub number: usize,
+    pub preview: bool,
+}
+impl Tab {
+    pub fn dirty(&self) -> bool {
+        self.forced || self.ed.query(SCI_GETMODIFY) != 0
+    }
+    pub fn title(&self) -> String {
+        self.path
+            .as_deref()
+            .map(files::name)
+            .unwrap_or_else(|| format!("Untitled {}", self.number))
+    }
+    pub fn apply(&self, p: &Prefs) -> Res<()> {
+        self.ed.syntax(self.lang, p.dark)?;
+        self.ed.send(SCI_SETZOOM, p.zoom as usize, 0);
+        self.ed.send(SCI_SETTABWIDTH, p.indent, 0);
+        self.ed.send(SCI_SETUSETABS, p.tabs as usize, 0);
+        self.ed.send(SCI_SETCARETLINEVISIBLE, p.current as usize, 0);
+        self.ed.send(SCI_SETVIEWWS, p.spaces as usize, 0);
+        self.ed.send(SCI_SETTABINDENTS, 1, 0);
+        self.ed.send(SCI_SETBACKSPACEUNINDENTS, 1, 0);
+        self.ed.send(SCI_SETSCROLLWIDTH, 1, 0);
+        self.ed.send(SCI_SETSCROLLWIDTHTRACKING, 1, 0);
+        Ok(())
+    }
+}
+pub struct Prefs {
+    pub dark: bool,
+    pub indent: usize,
+    pub tabs: bool,
+    pub zoom: i32,
+    pub current: bool,
+    pub spaces: bool,
+    pub restore: bool,
+    pub updates: bool,
+    pub recent: Vec<PathBuf>,
+}
+impl Prefs {
+    fn read(v: &Value) -> Self {
+        let flag = |key: &str| v[key].as_bool().unwrap_or(false);
+        Self {
+            dark: flag("dark"),
+            indent: if v["indent"] == 2 { 2 } else { 4 },
+            tabs: flag("tabs"),
+            zoom: v["zoom"].as_i64().unwrap_or(0).clamp(-5, 22) as i32,
+            current: flag("current"),
+            spaces: flag("spaces"),
+            restore: v["restore"].as_bool().unwrap_or(true),
+            updates: v["updates"].as_bool().unwrap_or(true),
+            recent: v["recent"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|x| x.as_str().map(PathBuf::from))
+                .take(12)
+                .collect(),
+        }
+    }
+    fn json(&self) -> Value {
+        json!({"dark":self.dark,"indent":self.indent,"tabs":self.tabs,"zoom":self.zoom,"current":self.current,"spaces":self.spaces,"restore":self.restore,"updates":self.updates,"recent":self.recent})
+    }
+}
+pub struct Store {
+    pub dir: PathBuf,
+    pub prefs: Prefs,
+    pub initial: Value,
+    _lock: Option<fs::File>,
+}
+impl Store {
+    pub fn new(dir: PathBuf, temporary: bool) -> Res<Self> {
+        let mut data = Value::Null;
+        let mut lock = None;
+        if !temporary {
+            fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let file = fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(dir.join("session.lock"))
+                .map_err(|e| e.to_string())?;
+            file.try_lock().map_err(|_|"MyTextEditor is already open. Use Ctrl+O or drop your files on the existing window.")?;
+            lock = Some(file);
+            let path = dir.join("session.json");
+            if path.exists() {
+                let raw = fs::read(&path).map_err(|e| e.to_string())?;
+                match serde_json::from_slice(&raw) {
+                    Ok(v) => data = v,
+                    Err(_) => {
+                        fs::rename(path, dir.join(format!("damaged-{}.json", files::now())))
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+        }
+        let prefs = Prefs::read(&data["prefs"]);
+        Ok(Self {
+            dir,
+            prefs,
+            initial: data,
+            _lock: lock,
+        })
+    }
+    pub fn persist(&self, tabs: &[Tab], active: usize, folder: Option<&Path>) -> Res<()> {
+        if self._lock.is_none() {
+            return Ok(());
+        }
+        let mut list = Vec::new();
+        let mut stored_index = 0;
+        for (i, tab) in tabs.iter().enumerate() {
+            let dirty = tab.dirty();
+            if !self.prefs.restore && !dirty {
+                continue;
+            }
+            if i <= active {
+                stored_index = list.len();
+            }
+            let draft = if dirty { Some(tab.ed.text()?) } else { None };
+            list.push(json!({"path":tab.path,"encoding":tab.encoding,"hash":tab.hash,"draft":draft,"eol":tab.ed.query(SCI_GETEOLMODE),
+                "pos":tab.ed.query(SCI_GETCURRENTPOS),"line":tab.ed.query(SCI_GETFIRSTVISIBLELINE),"preview":tab.preview}));
+        }
+        let data = json!({"prefs":self.prefs.json(),"documents":list,"active":stored_index,"folder":folder.filter(|_|self.prefs.restore)});
+        files::atomic(
+            &self.dir.join("session.json"),
+            &serde_json::to_vec(&data).map_err(|e| e.to_string())?,
+            None,
+            None,
+        )
+    }
+}
+impl App {
+    pub fn active(&self) -> &Tab {
+        &self.tabs[self.index]
+    }
+    pub fn ed(&self) -> Editor {
+        self.active().ed
+    }
+    pub fn paths(&self) -> Vec<PathBuf> {
+        self.tabs.iter().filter_map(|t| t.path.clone()).collect()
+    }
+    pub fn remember(&mut self, p: &Path) {
+        let list = &mut self.store.prefs.recent;
+        list.retain(|x| !x.as_os_str().eq_ignore_ascii_case(p.as_os_str()));
+        list.insert(0, p.to_owned());
+        list.truncate(12);
+    }
+    pub fn persist(&self) -> Res<()> {
+        self.store
+            .persist(&self.tabs, self.index, self.folder.as_deref())
+    }
+    pub fn restore(&mut self) {
+        let data = self.store.initial.take();
+        if let Some(folder) = data["folder"]
+            .as_str()
+            .map(PathBuf::from)
+            .filter(|f| f.is_dir())
+        {
+            self.folder = Some(folder);
+        }
+        let mut missing = 0;
+        let active = data["active"].as_u64().unwrap_or(0) as usize;
+        let mut restored_index = 0;
+        for (i, item) in data["documents"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            let p = item["path"].as_str().map(PathBuf::from);
+            let draft = item["draft"].as_str();
+            let res = if let Some(s) = draft {
+                self.add(
+                    p,
+                    s,
+                    item["encoding"].as_str().unwrap_or(files::UTF8),
+                    item["hash"].as_str().unwrap_or("").into(),
+                    true,
+                )
+            } else if let Some(path) = p {
+                self.open(&path, false)
+            } else {
+                self.blank()
+            };
+            if res.is_err() {
+                missing += 1;
+                continue;
+            }
+            let ed = self.ed();
+            if i <= active {
+                restored_index = self.index;
+            }
+            if draft.is_some() {
+                if let Some(eol) = item["eol"].as_u64().filter(|v| *v <= 2) {
+                    ed.send(SCI_SETEOLMODE, eol as usize, 0);
+                }
+            }
+            let pos = item["pos"]
+                .as_u64()
+                .unwrap_or(0)
+                .min(ed.query(SCI_GETLENGTH) as u64);
+            ed.send(SCI_GOTOPOS, pos as usize, 0);
+            ed.send(
+                SCI_SETFIRSTVISIBLELINE,
+                item["line"].as_u64().unwrap_or(0) as usize,
+                0,
+            );
+            self.tabs[self.index].preview = item["preview"].as_bool().unwrap_or(false);
+        }
+        if !self.tabs.is_empty() {
+            self.switch(restored_index);
+        }
+        if missing > 0 {
+            self.notice = format!("{missing} files could not be restored");
+        }
+    }
+    pub fn add(
+        &mut self,
+        path: Option<PathBuf>,
+        text: &str,
+        enc: &str,
+        hash: String,
+        forced: bool,
+    ) -> Res<()> {
+        let ed = unsafe { Editor::new(self.w)? };
+        self.serial += 1;
+        let lang = path.as_deref().map(language::language).unwrap_or("Text");
+        let tab = Tab {
+            ed,
+            path,
+            encoding: enc.into(),
+            hash,
+            forced,
+            lang,
+            number: self.serial,
+            preview: false,
+        };
+        if let Err(e) = tab
+            .apply(&self.store.prefs)
+            .and_then(|_| ed.initial_text(text))
+        {
+            unsafe {
+                DestroyWindow(ed.hwnd);
+            }
+            return Err(e);
+        }
+        self.tabs.push(tab);
+        self.switch(self.tabs.len() - 1);
+        Ok(())
+    }
+    pub fn blank(&mut self) -> Res<()> {
+        self.add(None, "", files::UTF8, String::new(), false)
+    }
+    pub fn open(&mut self, p: &Path, remember: bool) -> Res<()> {
+        let p = std::path::absolute(p).map_err(|e| e.to_string())?;
+        if p.is_dir() {
+            return self.browse(p);
+        }
+        if let Some(i) = self
+            .tabs
+            .iter()
+            .position(|t| t.path.as_ref().is_some_and(|x| files::same(x, &p)))
+        {
+            self.switch(i);
+            return Ok(());
+        }
+        let start = Instant::now();
+        let (text, enc, hash) = files::read(&p)?;
+        let reuse = remember
+            && self.tabs.len() == 1
+            && self.active().path.is_none()
+            && !self.active().dirty()
+            && self.ed().query(SCI_GETLENGTH) == 0;
+        self.add(Some(p.clone()), &text, enc, hash, false)?;
+        if reuse {
+            let old = self.tabs.remove(0);
+            self.index = 0;
+            unsafe {
+                DestroyWindow(old.ed.hwnd);
+            }
+        }
+        if remember {
+            self.remember(&p);
+        }
+        self.open_us = start.elapsed().as_micros();
+        Ok(())
+    }
+    pub fn switch(&mut self, i: usize) {
+        if i >= self.tabs.len() {
+            return;
+        }
+        self.index = i;
+        let ed = self.ed();
+        ACTIVE.set(ed.hwnd);
+        for tab in &self.tabs {
+            if tab.ed.hwnd != ed.hwnd {
+                unsafe {
+                    ShowWindow(tab.ed.hwnd, SW_HIDE);
+                }
+            }
+        }
+        self.notice.clear();
+        self.layout();
+        unsafe {
+            ShowWindow(ed.hwnd, SW_SHOW);
+            SetFocus(ed.hwnd);
+        }
+        occurrences::schedule(self.w, true);
+        self.update_title();
+        self.preview_later();
+    }
+    pub fn save(&mut self, save_as: bool) -> Res<bool> {
+        let original = self.active().path.clone();
+        let path = if original.is_none() || save_as {
+            let Some(p) = dialogs::file(self.w, true, original.as_deref())?
+                .into_iter()
+                .next()
+            else {
+                return Ok(false);
+            };
+            p
+        } else {
+            original.clone().unwrap()
+        };
+        if self
+            .tabs
+            .iter()
+            .enumerate()
+            .any(|(i, t)| i != self.index && t.path.as_ref().is_some_and(|p| files::same(p, &path)))
+        {
+            return Err("That file is open in another tab.".into());
+        }
+        let expected = if original.as_ref().is_some_and(|p| files::same(p, &path)) {
+            self.active().hash.clone()
+        } else if path.exists() {
+            files::digest(&fs::read(&path).map_err(|e| e.to_string())?)
+        } else {
+            String::new()
+        };
+        let data = files::encode(&self.ed().text()?, &self.active().encoding)?;
+        files::atomic(&path, &data, Some(&expected), None)?;
+        let tab = &mut self.tabs[self.index];
+        tab.hash = files::digest(&data);
+        tab.path = Some(path.clone());
+        tab.forced = false;
+        tab.ed.query(SCI_SETSAVEPOINT);
+        let lang = language::language(&path);
+        if lang != tab.lang {
+            tab.lang = lang;
+            tab.apply(&self.store.prefs)?;
+        }
+        self.remember(&path);
+        self.update_title();
+        self.notice = "Saved".into();
+        self.persist()?;
+        Ok(true)
+    }
+    pub fn close_tab(&mut self) -> Res<()> {
+        if self.active().dirty() {
+            match dialog(
+                self.w,
+                &format!(
+                    "Save changes to {} before closing?\n\nNo discards the draft.",
+                    self.active().title()
+                ),
+                MB_YESNOCANCEL | MB_ICONWARNING,
+            ) {
+                IDYES => {
+                    if !self.save(false)? {
+                        return Ok(());
+                    }
+                }
+                IDNO => {}
+                _ => return Ok(()),
+            }
+        }
+        if self.tabs.len() == 1 {
+            self.blank()?;
+            self.index = 0;
+        }
+        let tab = self.tabs.remove(self.index);
+        unsafe {
+            DestroyWindow(tab.ed.hwnd);
+        }
+        self.switch(self.index.min(self.tabs.len() - 1));
+        self.persist()
+    }
+    pub fn exit(&mut self) -> Res<bool> {
+        if self.tabs.iter().any(Tab::dirty) {
+            match dialog(
+                self.w,
+                "Save changes to disk before exiting?\n\nYes saves all changes. No keeps unsaved drafts in your local recovery session. Cancel returns to the editor.",
+                MB_YESNOCANCEL | MB_ICONQUESTION,
+            ) {
+                IDYES => {
+                    if !self.save_all()? {
+                        return Ok(false);
+                    }
+                }
+                IDNO => {}
+                _ => return Ok(false),
+            }
+        }
+        self.persist()?;
+        Ok(true)
+    }
+    pub fn save_all(&mut self) -> Res<bool> {
+        let active = self.index;
+        for i in 0..self.tabs.len() {
+            if self.tabs[i].dirty() {
+                self.switch(i);
+                if !self.save(false)? {
+                    return Ok(false);
+                }
+            }
+        }
+        self.switch(active);
+        Ok(true)
+    }
+}

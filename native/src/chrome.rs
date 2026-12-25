@@ -1,0 +1,572 @@
+use super::*;
+use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+pub fn px(w: HWND, n: i32) -> i32 {
+    unsafe { (n * GetDpiForWindow(w) as i32 + 48) / 96 }
+}
+fn rect(x: i32, y: i32, w: i32, h: i32) -> RECT {
+    RECT {
+        left: x,
+        top: y,
+        right: x + w,
+        bottom: y + h,
+    }
+}
+fn fill(dc: HDC, r: RECT, c: u32) {
+    unsafe {
+        SetDCBrushColor(dc, c);
+        FillRect(dc, &r, GetStockObject(DC_BRUSH) as HBRUSH);
+    }
+}
+fn text(dc: HDC, r: RECT, caption: &str, color: u32, font: HFONT, center: bool) {
+    unsafe {
+        let mut r = r;
+        let mut s = wide(caption);
+        SetTextColor(dc, color);
+        SetBkMode(dc, TRANSPARENT as i32);
+        let old = SelectObject(dc, font);
+        DrawTextW(
+            dc,
+            s.as_mut_ptr(),
+            -1,
+            &mut r,
+            DT_SINGLELINE
+                | DT_VCENTER
+                | DT_END_ELLIPSIS
+                | DT_NOPREFIX
+                | if center { DT_CENTER } else { DT_LEFT },
+        );
+        SelectObject(dc, old);
+    }
+}
+fn font(w: HWND, name: &str, size: i32, weight: i32) -> HFONT {
+    unsafe {
+        CreateFontW(
+            -px(w, size),
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET as u32,
+            0,
+            0,
+            CLEARTYPE_QUALITY as u32,
+            0,
+            wide(name).as_ptr(),
+        )
+    }
+}
+pub struct Controls {
+    pub find: HWND,
+    pub repl: HWND,
+    pub list: HWND,
+    pub results: HWND,
+    regular: HFONT,
+    bold: HFONT,
+    icons: HFONT,
+    pub zones: Vec<(RECT, usize)>,
+    width: i32,
+    height: i32,
+    top: i32,
+    side: i32,
+    bottom: i32,
+}
+pub fn palette() -> [u32; 6] {
+    // chrome, active surface, text, muted, accent, separator (COLORREF)
+    if dark() {
+        [0x322a23, 0x261f1a, 0xf4ede5, 0xcabaaa, 0xffca83, 0x50463e]
+    } else {
+        [0xf8f5f1, 0xffffff, 0x392b1b, 0x786554, 0xb96113, 0xe8dfd6]
+    }
+}
+pub fn get(w: HWND) -> String {
+    unsafe {
+        let mut s = vec![0u16; GetWindowTextLengthW(w) as usize + 1];
+        let n = GetWindowTextW(w, s.as_mut_ptr(), s.len() as i32);
+        String::from_utf16_lossy(&s[..n as usize])
+    }
+}
+pub fn list_items(w: HWND, items: impl Iterator<Item = String>) {
+    unsafe {
+        SendMessageW(w, WM_SETREDRAW, 0, 0);
+        SendMessageW(w, LB_RESETCONTENT, 0, 0);
+        let mut extent = 0;
+        for s in items {
+            extent = extent.max(s.chars().count().min(500) as usize * 9);
+            SendMessageW(w, LB_ADDSTRING, 0, wide(&s).as_ptr() as isize);
+        }
+        SendMessageW(w, LB_SETHORIZONTALEXTENT, extent, 0);
+        SendMessageW(w, WM_SETREDRAW, 1, 0);
+        InvalidateRect(w, null(), 1);
+    }
+}
+pub fn place(w: HWND, r: RECT, show: bool) {
+    unsafe {
+        if show {
+            MoveWindow(
+                w,
+                r.left,
+                r.top,
+                (r.right - r.left).max(0),
+                (r.bottom - r.top).max(0),
+                1,
+            );
+            ShowWindow(w, SW_SHOWNA);
+        } else {
+            ShowWindow(w, SW_HIDE);
+        }
+    }
+}
+impl Controls {
+    pub fn new(w: HWND) -> Res<Self> {
+        unsafe {
+            let regular = font(w, "Segoe UI", 14, 400);
+            let bold = font(w, "Segoe UI", 14, 600);
+            let icons = font(w, "Segoe MDL2 Assets", 16, 400);
+            let child = |class: &str, style: u32, id: usize| -> Res<HWND> {
+                let h = CreateWindowExW(
+                    0,
+                    wide(class).as_ptr(),
+                    null(),
+                    WS_CHILD | WS_TABSTOP | style,
+                    0,
+                    0,
+                    1,
+                    1,
+                    w,
+                    id as HMENU,
+                    GetModuleHandleW(null()),
+                    null(),
+                );
+                if h.is_null() {
+                    return Err(format!("Could not create {class}"));
+                }
+                SendMessageW(h, WM_SETFONT, regular as usize, 0);
+                Ok(h)
+            };
+            let liststyle = WS_VSCROLL | WS_HSCROLL | (LBS_NOTIFY | LBS_NOINTEGRALHEIGHT) as u32;
+            let list = child("LISTBOX", liststyle, LIST)?;
+            let results = child("LISTBOX", liststyle, RESULTS)?;
+            let find = child("EDIT", ES_AUTOHSCROLL as u32, INPUT)?;
+            let repl = child("EDIT", ES_AUTOHSCROLL as u32, OUTPUT)?;
+            for (h, s) in [(find, "Find"), (repl, "Replace with")] {
+                SendMessageW(h, EM_SETCUEBANNER, 1, wide(s).as_ptr() as isize);
+                SendMessageW(h, EM_SETLIMITTEXT, 8192, 0);
+            }
+            Ok(Self {
+                find,
+                repl,
+                list,
+                results,
+                regular,
+                bold,
+                icons,
+                zones: vec![],
+                width: 0,
+                height: 0,
+                top: 0,
+                side: 0,
+                bottom: 0,
+            })
+        }
+    }
+    pub fn theme(&mut self, w: HWND) {
+        unsafe {
+            let val = dark() as i32;
+            DwmSetWindowAttribute(w, 20, (&val as *const i32).cast(), 4);
+            for h in [self.list, self.results, self.find, self.repl] {
+                InvalidateRect(h, null(), 1);
+            }
+        }
+    }
+    pub fn hit(&self, p: POINT) -> Option<usize> {
+        self.zones
+            .iter()
+            .find(|(r, _)| p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom)
+            .map(|v| v.1)
+    }
+}
+impl Drop for Controls {
+    fn drop(&mut self) {
+        unsafe {
+            for h in [self.regular, self.bold, self.icons] {
+                DeleteObject(h);
+            }
+        }
+    }
+}
+impl App {
+    pub fn layout(&mut self) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        let p = |n| px(self.w, n);
+        let mut r: RECT = unsafe { zeroed() };
+        unsafe {
+            GetClientRect(self.w, &mut r);
+        }
+        let w = r.right;
+        let h = r.bottom;
+        let has_results = self.results.is_some();
+        let side = if self.side { p(226).min(w / 3) } else { 0 };
+        let rows = match self.mode {
+            0 => 0,
+            1 | 3 => 1,
+            _ => 2,
+        };
+        let top = p(40 + rows * 36);
+        let bottom = h - p(27) - if has_results { p(174).min(h / 3) } else { 0 };
+        let split = if self.active().preview {
+            (w - side) / 2
+        } else {
+            0
+        };
+        let ed = self.ed();
+        let c = &mut self.ui;
+        c.width = w;
+        c.height = h;
+        c.top = top;
+        c.side = side;
+        c.bottom = bottom;
+        place(
+            c.list,
+            rect(p(6), top + p(36), side - p(12), bottom - top - p(36)),
+            self.side,
+        );
+        place(
+            c.results,
+            rect(p(8), bottom + p(30), w - p(16), h - bottom - p(57)),
+            has_results,
+        );
+        let field = (w - p(354)).max(p(70));
+        place(c.find, rect(p(62), p(49), field - p(46), p(21)), rows > 0);
+        place(c.repl, rect(p(62), p(85), field - p(46), p(21)), rows > 1);
+        place(
+            ed.hwnd,
+            rect(
+                side,
+                top,
+                w - side - split - occurrences::width(self.w),
+                bottom - top,
+            ),
+            true,
+        );
+        if let Some(preview) = self.preview {
+            place(
+                preview.hwnd,
+                rect(w - split + p(1), top, split - p(1), bottom - top),
+                split > 0,
+            );
+        }
+        unsafe {
+            InvalidateRect(self.w, null(), 0);
+        }
+        occurrences::schedule(self.w, true);
+    }
+
+    pub fn paint(&mut self, dc: HDC) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        let p = |n| px(self.w, n);
+        let [base, page, ink, dim, accent, border] = palette();
+        let c = &mut self.ui;
+        let (w, h, side, top, bottom) = (c.width, c.height, c.side, c.top, c.bottom);
+        let row = p(40);
+        c.zones.clear();
+        fill(dc, rect(0, 0, w, h), base);
+        fill(dc, rect(0, top - p(1), w, p(1)), border);
+        let mut button = |r: RECT, id: usize, label: &str, hilite: bool, icon: bool| {
+            c.zones.push((r, id));
+            if hilite {
+                fill(dc, r, if dark() { 0x60422a } else { 0xfde9d6 });
+            }
+            text(
+                dc,
+                r,
+                label,
+                if hilite { accent } else { ink },
+                if icon { c.icons } else { c.regular },
+                true,
+            );
+        };
+        let tools = if w >= p(620) { 5 } else { 2 };
+        let right = w - tools * p(39);
+        for (i, (id, glyph, on)) in [
+            (SAVE, "\u{e74e}", false),
+            (FIND, "\u{e721}", self.mode != 0),
+            (FOLDER, "\u{e8b7}", self.side),
+            (PREVIEW, "\u{e89f}", self.tabs[self.index].preview),
+            (THEME, if dark() { "\u{e706}" } else { "\u{e708}" }, false),
+        ]
+        .iter()
+        .take(tools as usize)
+        .enumerate()
+        {
+            button(
+                rect(right + i as i32 * p(39), p(3), p(37), p(34)),
+                *id,
+                glyph,
+                *on,
+                true,
+            );
+        }
+        let overflow = self.tabs.len() as i32 * p(115) > right - p(44);
+        let maxw = right - p(if overflow { 82 } else { 44 });
+        let capacity = (maxw / p(115)).max(1) as usize;
+        let start = (self.index + 1).saturating_sub(capacity);
+        let tw = (maxw / (self.tabs.len().min(capacity) as i32)).min(p(204));
+        let mut x = p(4);
+        for (i, t) in self.tabs.iter().enumerate().skip(start).take(capacity) {
+            let selected = i == self.index;
+            let r = rect(x, p(3), tw - p(2), row - p(3));
+            if selected {
+                fill(dc, r, page);
+                fill(dc, rect(x, p(2), tw - p(2), p(3)), accent);
+            } else {
+                fill(dc, rect(x + tw - p(2), p(10), 1, row - p(20)), border);
+            }
+            let label = format!("{}{}", if t.dirty() { "●  " } else { "" }, t.title());
+            button(
+                rect(x + tw - p(32), p(7), p(28), p(28)),
+                TAB_CLOSE + i,
+                "\u{e711}",
+                false,
+                true,
+            );
+            button(
+                rect(x, p(4), tw - p(32), row - p(4)),
+                TAB + i,
+                "",
+                false,
+                false,
+            );
+            text(
+                dc,
+                rect(x + p(12), p(4), tw - p(43), row - p(4)),
+                &label,
+                if selected { ink } else { dim },
+                if selected { c.bold } else { c.regular },
+                false,
+            );
+            x += tw;
+        }
+        button(
+            rect(x, p(2), p(38), row - p(4)),
+            NEW,
+            "\u{e710}",
+            false,
+            true,
+        );
+        if overflow {
+            button(
+                rect(x + p(38), p(2), p(38), row - p(4)),
+                TABLIST,
+                "\u{e70d}",
+                false,
+                true,
+            );
+        }
+        if self.mode != 0 {
+            let field = (w - p(354)).max(p(70));
+            let x = p(26) + field;
+            let directory = self.mode >= 3;
+            for i in 0..if self.mode % 2 == 0 { 2 } else { 1 } {
+                let y = p(44 + 36 * i);
+                fill(dc, rect(p(8), y, field + p(16), p(28)), page);
+                text(
+                    dc,
+                    rect(p(10), y, p(48), p(28)),
+                    if i == 0 { "Find" } else { "With" },
+                    dim,
+                    c.regular,
+                    true,
+                );
+                fill(dc, rect(p(8), y + p(27), field + p(16), p(1)), accent);
+            }
+            let y = p(44);
+            button(rect(x, y, p(38), p(28)), CASE, "Aa", self.case, false);
+            button(
+                rect(x + p(40), y, p(65), p(28)),
+                WORD,
+                "Word",
+                self.word,
+                false,
+            );
+            button(
+                rect(x + p(108), y, p(68), p(28)),
+                SCOPE,
+                "Folder",
+                directory,
+                false,
+            );
+            if directory {
+                button(
+                    rect(x + p(180), y, p(104), p(28)),
+                    SCAN,
+                    "Search",
+                    true,
+                    false,
+                );
+            } else {
+                button(
+                    rect(x + p(184), y, p(46), p(28)),
+                    PREV,
+                    "\u{e70e}",
+                    false,
+                    true,
+                );
+                button(
+                    rect(x + p(233), y, p(46), p(28)),
+                    NEXT,
+                    "\u{e70d}",
+                    true,
+                    true,
+                );
+            }
+            button(
+                rect(w - p(38), y, p(32), p(28)),
+                HIDE,
+                "\u{e711}",
+                false,
+                true,
+            );
+            if self.mode % 2 == 0 {
+                let y = p(80);
+                if directory {
+                    button(
+                        rect(x, y, p(145), p(28)),
+                        SCAN,
+                        "Preview changes",
+                        false,
+                        false,
+                    );
+                    button(
+                        rect(x + p(150), y, p(134), p(28)),
+                        APPLY,
+                        "Apply changes…",
+                        true,
+                        false,
+                    );
+                } else {
+                    button(rect(x, y, p(112), p(28)), REPLACE, "Replace", false, false);
+                    button(
+                        rect(x + p(118), y, p(120), p(28)),
+                        ALL,
+                        "Replace all",
+                        true,
+                        false,
+                    );
+                }
+            }
+        }
+        if self.side {
+            fill(dc, rect(0, top, side, bottom - top), page);
+            fill(dc, rect(side - 1, top, 1, bottom - top), border);
+            let folder = self
+                .folder
+                .as_deref()
+                .map(files::name)
+                .unwrap_or_else(|| "Open folder".into());
+            button(rect(p(3), top, p(30), p(34)), UP, "\u{e74a}", false, true);
+            button(
+                rect(p(34), top, side - p(100), p(34)),
+                FOLDER,
+                &folder,
+                false,
+                false,
+            );
+            button(
+                rect(side - p(66), top, p(32), p(34)),
+                RELOAD,
+                "\u{e72c}",
+                false,
+                true,
+            );
+            button(
+                rect(side - p(34), top, p(32), p(34)),
+                SIDEBAR,
+                "\u{e711}",
+                false,
+                true,
+            );
+        }
+        if let Some(res) = &self.results {
+            let title = format!(
+                "{} matches   ·   {} files eligible for changes   ·   {} skipped{}    —    Double-click a result to open",
+                res.rows.len(),
+                res.plan.len(),
+                res.skipped,
+                if res.truncated {
+                    "   ·   Results limited"
+                } else {
+                    ""
+                }
+            );
+            text(
+                dc,
+                rect(p(14), bottom, w - p(60), p(30)),
+                &title,
+                ink,
+                c.bold,
+                false,
+            );
+            button(
+                rect(w - p(39), bottom, p(35), p(30)),
+                CLEARRESULTS,
+                "\u{e711}",
+                false,
+                true,
+            );
+        }
+        let tab = &self.tabs[self.index];
+        let ed = tab.ed;
+        let pos = ed.query(SCI_GETCURRENTPOS) as usize;
+        let line = ed.send(SCI_LINEFROMPOSITION, pos, 0) + 1;
+        let col = ed.send(SCI_GETCOLUMN, pos, 0) + 1;
+        let count = ed.query(SCI_GETSELECTIONS);
+        let summary = occurrences::label().unwrap_or_else(|| {
+            if count > 1 {
+                format!("{count} selections")
+            } else {
+                match ed.query(SCI_GETLINECOUNT) {
+                    1 => "1 line".into(),
+                    n => format!("{n} lines"),
+                }
+            }
+        });
+        let left = if self.notice.is_empty() {
+            format!("Ln {line}, Col {col}     ·     {summary}")
+        } else {
+            self.notice.clone()
+        };
+        let eol = ["CRLF", "CR", "LF"][ed.query(SCI_GETEOLMODE).clamp(0, 2) as usize];
+        let right = format!(
+            "{}      {}      {}      {} pt",
+            tab.lang,
+            tab.encoding,
+            eol,
+            12 + ed.query(SCI_GETZOOM)
+        );
+        fill(dc, rect(0, h - p(27), w, 1), border);
+        text(
+            dc,
+            rect(p(13), h - p(27), w - p(292), p(27)),
+            &left,
+            ink,
+            c.regular,
+            false,
+        );
+        text(
+            dc,
+            rect(w - p(283), h - p(27), p(280), p(27)),
+            &right,
+            dim,
+            c.regular,
+            true,
+        );
+        occurrences::paint(self.w, ed, dc);
+    }
+}
