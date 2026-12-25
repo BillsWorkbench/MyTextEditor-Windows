@@ -1,0 +1,46 @@
+name: Windows editor validation
+
+on:
+  push:
+    branches: [prototype/rust-win32]
+    paths:
+      - 'native/**'
+      - '.github/workflows/windows-rust.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: windows-2025
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: native
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Check toolchain and source formatting
+        run: |
+          rustup default stable
+          rustc -vV
+          python --version
+          rustfmt --edition 2024 --check src/main.rs setup.rs
+      - name: Prepare verified editor libraries
+        run: .\dependencies.ps1
+      - name: Run native Windows regression tests
+        run: cargo test --locked --release -- --nocapture --test-threads=1
+      - name: Build the standalone app and installer
+        run: .\package.ps1
+      - name: Verify icon, version, isolated launch and runtime repair
+        run: python test_standalone.py
+      - name: Verify installer and upgrade in a disposable profile
+        run: |
+          $process = Start-Process -FilePath '.\target\dist\MyTextEditor-Setup-x64.exe' -ArgumentList '--verify' -WindowStyle Hidden -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Setup verification failed ($($process.ExitCode))" }
+      - name: Check startup, rendering, scrolling and 50 tabs
+        run: |
+          $version = (Get-Item '.\target\dist\MyTextEditor-Setup-x64.exe').VersionInfo.ProductVersion
+          python benchmark.py --exe "target/dist/MyTextEditor-$version-x64.exe" --runs 2 --stress --scroll
