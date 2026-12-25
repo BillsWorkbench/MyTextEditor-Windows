@@ -58,6 +58,16 @@ pub const OUTPUT: usize = 183;
 pub const UP: usize = 184;
 pub const RELOAD: usize = 185;
 pub const CLEARRESULTS: usize = 186;
+pub const GOTO: usize = 190;
+pub const GO: usize = 191;
+pub const FOLD: usize = 192;
+pub const FOLDALL: usize = 193;
+pub const EXPANDALL: usize = 194;
+pub const DUPLICATE: usize = 195;
+pub const PIN: usize = 196;
+pub const REVERT: usize = 197;
+pub const EXPLORER: usize = 198;
+pub const AUTOINDENT: usize = 199;
 pub const ENC: usize = 200;
 pub const EOL: usize = 210;
 pub const TAB: usize = 1000;
@@ -104,30 +114,6 @@ impl App {
             self.ed(),
             self.active().lang == "HTML",
         )
-    }
-    pub fn browse(&mut self, path: PathBuf) -> Res<()> {
-        let path = std::path::absolute(path).map_err(|e| e.to_string())?;
-        let mut entries = std::fs::read_dir(&path)
-            .map_err(|e| e.to_string())?
-            .flatten()
-            .filter_map(|e| {
-                Some((
-                    !e.file_type().ok()?.is_dir(),
-                    e.file_name().to_string_lossy().to_lowercase(),
-                    e.path(),
-                ))
-            })
-            .collect::<Vec<_>>();
-        if self.folder.as_ref() != Some(&path) {
-            self.stop_search();
-        }
-        entries.sort();
-        self.entries = entries.into_iter().map(|(_, _, p)| p).collect();
-        self.ui.folder_items(&self.entries, &self.tabs);
-        self.side = true;
-        self.folder = Some(path);
-        self.layout();
-        Ok(())
     }
     fn pick_folder(&mut self) -> Res<bool> {
         if let Some(p) = dialogs::folder(self.w) {
@@ -292,6 +278,14 @@ impl App {
         let ed = self.ed();
         self.notice.clear();
         match id {
+            EXPLORER => explorer::toggle(self.w)?,
+            REVERT => {
+                if self.active().path.is_none() {
+                    return Err("This tab has no file on disk.".into());
+                }
+                self.tabs[self.index].check_disk(true);
+            }
+            PIN => self.toggle_pin(),
             NEW => self.blank()?,
             OPEN => {
                 for p in dialogs::file(self.w, false, None)? {
@@ -300,6 +294,9 @@ impl App {
             }
             FOLDER => {
                 self.pick_folder()?;
+            }
+            SAVE if self.active().path.as_deref().is_some_and(files::remote) => {
+                self.queue_save()?
             }
             SAVE | SAVEAS => {
                 self.save(id == SAVEAS)?;
@@ -345,6 +342,35 @@ impl App {
                 }
             }
             COMMENT => self.comment()?,
+            DUPLICATE => {
+                ed.query(SCI_LINEDUPLICATE);
+            }
+            GOTO => self.go_bar(),
+            GO => {
+                let n = chrome::get(self.ui.line).parse::<usize>().unwrap_or(0);
+                if let Err(e) = ed.go_line(n) {
+                    self.notice = e;
+                } else {
+                    self.command(HIDE)?;
+                }
+            }
+            FOLD => {
+                let mut line = ed.line();
+                if ed.send(SCI_GETFOLDLEVEL, line, 0) & 0x2000 == 0 {
+                    let parent = ed.send(SCI_GETFOLDPARENT, line, 0);
+                    if parent >= 0 {
+                        line = parent as usize;
+                    }
+                }
+                ed.send(SCI_TOGGLEFOLD, line, 0);
+            }
+            FOLDALL | EXPANDALL => {
+                ed.send(SCI_COLOURISE, 0, -1);
+                ed.send(SCI_FOLDALL, (id == EXPANDALL) as usize, 0);
+            }
+            AUTOINDENT => {
+                self.store.prefs.autoindent = !self.store.prefs.autoindent;
+            }
             FIND..=REPLACEDIR => self.search_bar(id - FIND + 1)?,
             NEXT | PREV | REPLACE | ALL => {
                 if self.query().find.is_empty() {
@@ -375,8 +401,12 @@ impl App {
                 self.layout();
             }
             SIDEBAR => {
-                if !self.side && self.folder.is_none() {
-                    self.command(FOLLOW)?;
+                if !self.side {
+                    if let Some(path) = self.folder.clone() {
+                        self.browse(path)?;
+                    } else {
+                        self.command(FOLLOW)?;
+                    }
                 } else {
                     self.side = !self.side;
                     self.layout();
@@ -482,16 +512,19 @@ impl App {
             }
             LIST => {
                 let i = unsafe { SendMessageW(self.ui.list, LB_GETCURSEL, 0, 0) } as usize;
-                if let Some(f) = self.entries.get(i).cloned() {
-                    self.open(&f, true)?;
-                }
+                self.open_row(i)?;
             }
             RESULTS => {
                 let i = unsafe { SendMessageW(self.ui.results, LB_GETCURSEL, 0, 0) } as usize;
                 if let Some(r) = self.results.as_ref().and_then(|r| r.rows.get(i)) {
                     let (p, pos, len) = (r.path.clone(), r.pos, r.len);
                     self.open(&p, true)?;
-                    self.ed().select(pos, pos + len);
+                    if let Some(view) = &mut self.tabs[self.index].disk.pending {
+                        view.pos = pos;
+                        view.selection = len;
+                    } else {
+                        self.ed().select(pos, pos + len);
+                    }
                 }
             }
             CLEARRESULTS => {

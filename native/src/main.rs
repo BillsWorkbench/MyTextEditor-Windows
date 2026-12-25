@@ -1,11 +1,15 @@
 #![windows_subsystem = "windows"]
 mod chrome;
+mod code;
 mod commands;
 mod dialogs;
+mod disk;
 mod editor;
+mod explorer;
 mod files;
 mod language;
 mod messages;
+mod navigation;
 mod occurrences;
 mod preview;
 mod render_check;
@@ -82,6 +86,8 @@ struct App {
     tabs: Vec<Tab>,
     index: usize,
     serial: usize,
+    drag: Option<(usize, usize, i32)>,
+    tree: navigation::Tree,
     side: bool,
     folder: Option<PathBuf>,
     entries: Vec<PathBuf>,
@@ -110,6 +116,8 @@ impl App {
             tabs: vec![],
             index: 0,
             serial: 0,
+            drag: None,
+            tree: Default::default(),
             side: false,
             folder: None,
             entries: vec![],
@@ -161,11 +169,25 @@ impl App {
         let ctrl = down(VK_CONTROL);
         let shift = down(VK_SHIFT);
         let alt = down(VK_MENU);
-        let input = target == self.ui.find || target == self.ui.repl;
+        let input = target == self.ui.line || target == self.ui.find || target == self.ui.repl;
         let id = if key == VK_ESCAPE && self.mode != 0 {
             HIDE
         } else if key == VK_ESCAPE && self.results.is_some() {
             CLEARRESULTS
+        } else if key == VK_RETURN && target == self.ui.line {
+            GO
+        } else if key == VK_RETURN
+            && target == self.ed().hwnd
+            && !ctrl
+            && !shift
+            && !alt
+            && self.store.prefs.autoindent
+            && self.ed().query(SCI_GETSELECTIONS) == 1
+            && self.ed().query(SCI_GETSELECTIONEMPTY) != 0
+        {
+            self.ed()
+                .newline(self.active().lang, self.store.prefs.indent);
+            return Ok(true);
         } else if key == VK_RETURN && input {
             if self.mode >= 3 {
                 SCAN
@@ -180,7 +202,7 @@ impl App {
             LIST
         } else if key == VK_RETURN && target == self.ui.results {
             RESULTS
-        } else if input && key == VK_TAB && !ctrl {
+        } else if input && key == VK_TAB && !ctrl && self.mode != 5 {
             unsafe {
                 SetFocus(if self.mode % 2 == 0 && target == self.ui.find {
                     self.ui.repl
@@ -207,6 +229,12 @@ impl App {
                 (VK_H, true) => REPLACEDIR,
                 (VK_L, true) => MATCHES,
                 (VK_D, false) => ADDMATCH,
+                (VK_D, true) => DUPLICATE,
+                (VK_G, false) => GOTO,
+                (VK_R, true) => REVERT,
+                (VK_P, true) => PIN,
+                (VK_OEM_4, true) => FOLD,
+                (VK_OEM_6, true) => EXPANDALL,
                 (VK_OEM_2, false) => COMMENT,
                 (VK_B, false) => SIDEBAR,
                 (VK_V, true) => PREVIEW,
@@ -264,6 +292,8 @@ impl App {
             let w = self.w;
             let ed = self.ed();
             match msg {
+                explorer::OPEN_PATHS => explorer::drain(self),
+                WM_EXITSIZEMOVE => self.snapshot_later(),
                 WM_SIZE => self.layout(),
                 WM_GETMINMAXINFO => {
                     let info = &mut *(lp as *mut MINMAXINFO);
@@ -297,6 +327,37 @@ impl App {
                 WM_ERASEBKGND => return Ok(Some(1)),
                 WM_INITMENU => dialogs::sync(self),
                 WM_DROPFILES => self.drop_files(wp as HDROP)?,
+                WM_RBUTTONUP | WM_MOUSEMOVE | WM_LBUTTONUP => {
+                    let p = POINT {
+                        x: lp as i16 as i32,
+                        y: (lp >> 16) as i16 as i32,
+                    };
+                    let target = self.tab_at(p);
+                    if msg == WM_RBUTTONUP {
+                        if let Some(i) = target {
+                            self.tab_menu(i, p)?;
+                        }
+                    } else if let Some((from, to, origin)) = self.drag {
+                        let target = target.filter(|_| (p.x - origin).abs() >= px(w, 5));
+                        if msg == WM_LBUTTONUP {
+                            self.drag = None;
+                            ReleaseCapture();
+                            if let Some(i) = target {
+                                self.move_tab(from, i);
+                            }
+                            InvalidateRect(w, null(), 0);
+                        } else if target.unwrap_or(from) != to {
+                            self.drag = Some((from, target.unwrap_or(from), origin));
+                            InvalidateRect(w, null(), 0);
+                        }
+                    } else {
+                        return Ok(None);
+                    }
+                }
+                WM_CAPTURECHANGED | WM_CANCELMODE => {
+                    self.drag = None;
+                    InvalidateRect(w, null(), 0);
+                }
                 WM_LBUTTONDOWN | WM_MBUTTONDOWN => {
                     let p = POINT {
                         x: lp as i16 as i32,
@@ -311,6 +372,10 @@ impl App {
                             }
                         }
                         self.command(id)?;
+                        if msg == WM_LBUTTONDOWN && (TAB..TAB_CLOSE).contains(&id) {
+                            self.drag = Some((id - TAB, id - TAB, p.x));
+                            SetCapture(w);
+                        }
                     } else {
                         occurrences::point(w, ed, p, true);
                     }
@@ -353,6 +418,7 @@ impl App {
                             SCN_UPDATEUI => {
                                 occurrences::schedule(w, false);
                                 ed.resize_margin();
+                                ed.show_braces();
                             }
                             _ => {}
                         }
@@ -377,6 +443,12 @@ impl App {
                     KillTimer(w, wp);
                     self.render()?;
                 }
+                WM_TIMER if wp == disk::WATCH => {
+                    if explorer::waiting() {
+                        explorer::drain(self);
+                    }
+                    self.poll_disk()?;
+                }
                 WM_TIMER if wp == POLL => self.poll()?,
                 MEASURE if self.bench => {
                     self.measure();
@@ -398,6 +470,9 @@ impl App {
 use chrome::px;
 unsafe extern "system" fn window(w: HWND, msg: u32, wp: usize, lp: isize) -> isize {
     unsafe {
+        if msg == WM_COPYDATA {
+            return explorer::receive(w, lp);
+        }
         if msg == WM_DESTROY {
             PostQuitMessage(0);
             return 0;
@@ -482,10 +557,18 @@ unsafe fn run(start: Instant, bench: bool, paths: Vec<PathBuf>) -> Res<()> {
             dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
             dwICC: ICC_STANDARD_CLASSES,
         });
-        let store = Store::new(files::runtime_dir(), bench)?;
+        let store = match Store::new(files::runtime_dir(), bench) {
+            Ok(store) => store,
+            Err(_) if !bench && explorer::forward(&paths) => return Ok(()),
+            Err(e) => return Err(e),
+        };
         DARK.set(store.prefs.dark);
         let instance = GetModuleHandleW(null());
-        let class = wide("BillsWorkbench.MyTextEditor");
+        let class = wide(if bench {
+            "BillsWorkbench.MyTextEditor.Bench"
+        } else {
+            explorer::CLASS
+        });
         let mut wc: WNDCLASSW = zeroed();
         wc.lpszClassName = class.as_ptr();
         wc.hInstance = instance;
@@ -495,6 +578,7 @@ unsafe fn run(start: Instant, bench: bool, paths: Vec<PathBuf>) -> Res<()> {
         if RegisterClassW(&wc) == 0 {
             return Err("Window registration failed".into());
         }
+        let (width, height, show) = navigation::window_size(&store.initial["window"]);
         let w = CreateWindowExW(
             0,
             class.as_ptr(),
@@ -502,8 +586,8 @@ unsafe fn run(start: Instant, bench: bool, paths: Vec<PathBuf>) -> Res<()> {
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            1100,
-            730,
+            width,
+            height,
             null_mut(),
             null_mut(),
             instance,
@@ -517,9 +601,6 @@ unsafe fn run(start: Instant, bench: bool, paths: Vec<PathBuf>) -> Res<()> {
         let mut app = App::new(w, store, bench, start)?;
         if !bench {
             app.restore();
-            if let Some(folder) = app.folder.clone() {
-                let _ = app.browse(folder);
-            }
         }
         for path in paths {
             if let Err(e) = app.open(&path, !bench) {
@@ -538,7 +619,10 @@ unsafe fn run(start: Instant, bench: bool, paths: Vec<PathBuf>) -> Res<()> {
         }
         APP.with(|s| *s.borrow_mut() = Some(app));
         SendMessageW(w, WM_SIZE, 0, 0);
-        ShowWindow(w, SW_SHOWNORMAL);
+        if !bench {
+            SetTimer(w, disk::WATCH, 350, None);
+        }
+        ShowWindow(w, show);
         SetFocus(ed.hwnd);
         UpdateWindow(w);
         let mut m: MSG = zeroed();

@@ -1,10 +1,10 @@
-# MyTextEditor for Windows · Rust 0.3.0
+# MyTextEditor for Windows · Rust 0.4.0
 
-A native x64 Windows editor built with Rust, Win32, Scintilla and Lexilla. This branch contains the first three phases of the Rust editor. The WinUI 3 project remains available in the repository root.
+A native x64 Windows editor built with Rust, Win32, Scintilla and Lexilla. This branch contains the first four phases of the Rust editor. The WinUI 3 project remains available in the repository root.
 
 ## Try it
 
-Extract the entire portable ZIP and run **MyTextEditor.exe**. Keep both DLLs next to the executable. Alternatively run **MyTextEditor-Setup-x64.exe** to add a Start menu shortcut and enable release updates. Both editions use the same local settings. Use one editor window at a time. Drop files on it or use Ctrl+O to add tabs.
+Extract the entire portable ZIP and run **MyTextEditor.exe**. Keep both DLLs next to the executable. Alternatively run **MyTextEditor-Setup-x64.exe** to add a Start menu shortcut and enable release updates. Both editions use the same local settings. Close earlier builds before trying 0.4.0. Subsequent launches of the same executable forward files and folders to the existing window. Drop files on it or use Ctrl+O to add tabs.
 
 Double-click a word to see all its case-sensitive whole-word matches in gold. The strip beside the scrollbar maps them across the document. Blue marks your current selection. Click a marker to jump there, or click again to cycle through matches sharing a marker. Click in the text to clear highlights. A single-line selection of up to 4,096 UTF-8 bytes also works.
 
@@ -48,6 +48,47 @@ Ctrl+Shift+T switches between light and dark. Settings includes current-line hig
 **Installed edition** lives under `%LOCALAPPDATA%\Programs\MyTextEditor\<version>`. It checks this repository's latest public stable GitHub release at startup by default. You can disable automatic checks or check manually under Settings. Checks do not send document contents. A newer compatible installer with a matching GitHub SHA-256 digest installs beside the current version. After closing your current session, use the Start menu to launch the new version. Older versions are retained. Portable builds do not self-update.
 
 To remove the installed edition, close the app, remove its Start menu shortcut and remove the version folders under the installation directory. Keep the separate recovery directory until you have saved all drafts.
+
+### Phase 4 · Everyday editing
+
+| Action | How |
+| --- | --- |
+| Go to a line, even inside a folded block | Ctrl+G, enter the line number, then Enter |
+| Toggle a fold | Click a triangle beside a line number or press Ctrl+Shift+[ |
+| Fold or expand the whole file | View → Fold all or Ctrl+Shift+] to expand all |
+| Duplicate the current line | Ctrl+Shift+D |
+| Match brackets | Put the caret next to a parenthesis, square bracket or brace |
+| Pin or unpin a tab | Right-click its label or press Ctrl+Shift+P |
+| Reorder tabs | Drag a label onto another tab in its group |
+| Expand or collapse a folder | Double-click the folder or select it and press Enter |
+| Reload the current file | File → Reload from disk or Ctrl+Shift+R |
+
+Folding follows the language lexer. Plain text has no folding gutter. Enter keeps indentation and adds one level after common code block openings, including a Python colon. Settings → Automatic indentation toggles it. A diamond identifies a pinned tab. Pins stay on the left and reopen even when ordinary tab restoration is off. Closing a pinned tab explicitly removes the pin. The editor remembers window size and maximization, the active tab, cursor and scroll positions, folder visibility and expanded directories.
+
+**External changes** are checked for the active file about every three seconds using file size and modification time. When those change, the editor compares file contents. A reload prompt lets you keep your text or read the new version. Choose No and then Save As to preserve both copies. Normal saves also compare the original content hash before replacing the file.
+
+**Network files** on UNC paths and mapped network drives open in the background. While loading, the tab is read-only. Ctrl+S on an existing network file checkpoints the draft locally and writes in the background. Edits made during the write remain unsaved. Save As, Save All and save-on-exit can wait on Windows for a slow share. Offline documents retry while active. Use the refresh button for unavailable folders.
+
+**Recovery** also keeps the previous checkpoint in session.previous.json. Both session files can contain plain-text drafts. A damaged session file is set aside and the editor tries the prior checkpoint. A recent edit can be missing after a crash. Recovery is separate from saving your files.
+
+**Explorer** is optional. Put the editor in its intended location first. Enable Settings → Open with MyTextEditor in File Explorer and confirm. Right-click a file or directory and look under Show more options on Windows 11. This adds per-user commands only. Your default apps stay unchanged. Disable the setting before moving or deleting the editor. If you change executable locations, enable it again from the new build.
+
+### Windows 0.4.0 test checklist
+
+Use disposable copies of a Python file, a Markdown file and a second file in a nested folder. There is no need to execute the code.
+
+1. Open the parent folder with Ctrl+Shift+O. Expand two levels and open three tabs. Pin one, drag the others into a new order and resize the window.
+2. Edit a file. Confirm a tab dot and bold filename, undo, redo and save. Double-click a repeated word, jump via a scrollbar marker, then use Ctrl+Shift+L and undo a multi-cursor edit.
+3. In Python, put the caret after a function header ending in a colon and press Enter. Duplicate the new line. Check paired and unmatched brackets. Collapse a function, then use Ctrl+G to jump inside it.
+4. Try Ctrl+F and Ctrl+H. Search the folder with Ctrl+Shift+F. Preview a replacement with Ctrl+Shift+H. Open files should be excluded from bulk writes. Confirm backups next to any changed copies. Check Markdown preview with Ctrl+Shift+V in each theme.
+5. Edit a clean, active file in another editor and save there. Accept the reload. Repeat with local unsaved text and decline the reload. Use Save As to keep both copies.
+6. Leave a draft open, exit the entire editor and choose No to keep drafts. Reopen 0.4.0 and check the draft, tab order, pin, caret, expanded folders and window size. Closing an individual tab with No discards that draft.
+7. With a disposable network copy, save and continue typing. Check the file contents and dirty indicator. If the share is unavailable, keep the local draft and try Save As to a local path.
+8. Optionally enable the Explorer command, open a file and then a folder from Explorer, confirm the existing window receives both, and toggle the command off to remove it.
+
+### Mac comparison
+
+The Windows and Mac builds now share draft recovery, folder search, pinned tabs, modified filenames in bold, code navigation and split Markdown preview. The Mac RC3 guide also describes quick notes, side-by-side file comparison, regex replacement, file management from the folder tree and draggable pane dividers. Those remain candidates for a later Windows phase. Windows uses double-click to open a tree entry.
 
 ## Build and test
 

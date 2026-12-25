@@ -11,8 +11,19 @@ pub struct Tab {
     pub lang: &'static str,
     pub number: usize,
     pub preview: bool,
+    pub pinned: bool,
+    pub disk: disk::Disk,
 }
 impl Tab {
+    pub fn ready_to_save(&self) -> Res<()> {
+        if self.disk.pending.is_some() {
+            return Err("Wait for the file to finish opening before saving.".into());
+        }
+        if self.disk.saving.is_some() {
+            return Err("A network save is in progress. Wait for it to finish.".into());
+        }
+        Ok(())
+    }
     pub fn dirty(&self) -> bool {
         self.forced || self.ed.query(SCI_GETMODIFY) != 0
     }
@@ -39,6 +50,7 @@ impl Tab {
 pub struct Prefs {
     pub dark: bool,
     pub indent: usize,
+    pub autoindent: bool,
     pub tabs: bool,
     pub zoom: i32,
     pub current: bool,
@@ -52,6 +64,7 @@ impl Prefs {
         let flag = |key: &str| v[key].as_bool().unwrap_or(false);
         Self {
             dark: flag("dark"),
+            autoindent: v["autoindent"].as_bool().unwrap_or(true),
             indent: if v["indent"] == 2 { 2 } else { 4 },
             tabs: flag("tabs"),
             zoom: v["zoom"].as_i64().unwrap_or(0).clamp(-5, 22) as i32,
@@ -69,7 +82,7 @@ impl Prefs {
         }
     }
     fn json(&self) -> Value {
-        json!({"dark":self.dark,"indent":self.indent,"tabs":self.tabs,"zoom":self.zoom,"current":self.current,"spaces":self.spaces,"restore":self.restore,"updates":self.updates,"recent":self.recent})
+        json!({"autoindent":self.autoindent,"dark":self.dark,"indent":self.indent,"tabs":self.tabs,"zoom":self.zoom,"current":self.current,"spaces":self.spaces,"restore":self.restore,"updates":self.updates,"recent":self.recent})
     }
 }
 pub struct Store {
@@ -93,13 +106,20 @@ impl Store {
             file.try_lock().map_err(|_|"MyTextEditor is already open. Use Ctrl+O or drop your files on the existing window.")?;
             lock = Some(file);
             let path = dir.join("session.json");
-            if path.exists() {
-                let raw = fs::read(&path).map_err(|e| e.to_string())?;
-                match serde_json::from_slice(&raw) {
-                    Ok(v) => data = v,
-                    Err(_) => {
-                        fs::rename(path, dir.join(format!("damaged-{}.json", files::now())))
-                            .map_err(|e| e.to_string())?;
+            for candidate in [path, dir.join("session.previous.json")] {
+                if !candidate.try_exists().map_err(|e| e.to_string())? {
+                    continue;
+                }
+                let raw = fs::read(&candidate).map_err(|e| e.to_string())?;
+                match serde_json::from_slice::<Value>(&raw) {
+                    Ok(v) if v["documents"].is_array() && v["prefs"].is_object() => {
+                        data = v;
+                        break;
+                    }
+                    _ => {
+                        let damaged =
+                            format!("damaged-{}-{}", files::now(), files::name(&candidate));
+                        fs::rename(candidate, dir.join(damaged)).map_err(|e| e.to_string())?;
                     }
                 }
             }
@@ -112,31 +132,47 @@ impl Store {
             _lock: lock,
         })
     }
-    pub fn persist(&self, tabs: &[Tab], active: usize, folder: Option<&Path>) -> Res<()> {
+    pub fn persist(&self, app: &App) -> Res<()> {
         if self._lock.is_none() {
             return Ok(());
         }
+        let tabs = &app.tabs;
+        let active = app.index;
         let mut list = Vec::new();
         let mut stored_index = 0;
         for (i, tab) in tabs.iter().enumerate() {
             let dirty = tab.dirty();
-            if !self.prefs.restore && !dirty {
+            if !self.prefs.restore && !dirty && !tab.pinned {
                 continue;
             }
             if i <= active {
                 stored_index = list.len();
             }
-            let draft = if dirty { Some(tab.ed.text()?) } else { None };
+            let view = tab
+                .disk
+                .pending
+                .unwrap_or_else(|| disk::View::current(tab.ed));
+            let draft = if dirty || (tab.disk.offline && tab.disk.pending.is_none()) {
+                Some(tab.ed.text()?)
+            } else {
+                None
+            };
             list.push(json!({"path":tab.path,"encoding":tab.encoding,"hash":tab.hash,"draft":draft,"eol":tab.ed.query(SCI_GETEOLMODE),
-                "pos":tab.ed.query(SCI_GETCURRENTPOS),"line":tab.ed.query(SCI_GETFIRSTVISIBLELINE),"preview":tab.preview}));
+                "pinned":tab.pinned,"x":view.x,
+                "pos":view.pos,"line":view.top,"preview":tab.preview}));
         }
-        let data = json!({"prefs":self.prefs.json(),"documents":list,"active":stored_index,"folder":folder.filter(|_|self.prefs.restore)});
-        files::atomic(
-            &self.dir.join("session.json"),
-            &serde_json::to_vec(&data).map_err(|e| e.to_string())?,
-            None,
-            None,
-        )
+        let data = json!({"prefs":self.prefs.json(),"documents":list,"active":stored_index,"window":navigation::geometry(app.w),"side":app.side,"expanded":self.prefs.restore.then_some(&app.tree.expanded),"folder":app.folder.as_ref().filter(|_|self.prefs.restore)});
+        let encoded = serde_json::to_vec(&data).map_err(|e| e.to_string())?;
+        let path = self.dir.join("session.json");
+        let previous = self.dir.join("session.previous.json");
+        if path.is_file() {
+            if previous.exists() {
+                fs::remove_file(&previous).map_err(|e| e.to_string())?;
+            }
+            files::atomic(&path, &encoded, None, Some(&previous))
+        } else {
+            files::atomic(&path, &encoded, None, None)
+        }
     }
 }
 impl App {
@@ -156,17 +192,18 @@ impl App {
         list.truncate(12);
     }
     pub fn persist(&self) -> Res<()> {
-        self.store
-            .persist(&self.tabs, self.index, self.folder.as_deref())
+        self.store.persist(self)
     }
     pub fn restore(&mut self) {
         let data = self.store.initial.take();
         if let Some(folder) = data["folder"]
             .as_str()
             .map(PathBuf::from)
-            .filter(|f| f.is_dir())
+            .filter(|f| f.is_absolute())
         {
             self.folder = Some(folder);
+            self.tree.expanded =
+                serde_json::from_value(data["expanded"].clone()).unwrap_or_default();
         }
         let mut missing = 0;
         let active = data["active"].as_u64().unwrap_or(0) as usize;
@@ -205,20 +242,28 @@ impl App {
                     ed.send(SCI_SETEOLMODE, eol as usize, 0);
                 }
             }
-            let pos = item["pos"]
-                .as_u64()
-                .unwrap_or(0)
-                .min(ed.query(SCI_GETLENGTH) as u64);
-            ed.send(SCI_GOTOPOS, pos as usize, 0);
-            ed.send(
-                SCI_SETFIRSTVISIBLELINE,
-                item["line"].as_u64().unwrap_or(0) as usize,
-                0,
-            );
+            let view = disk::View {
+                pos: item["pos"].as_u64().unwrap_or(0) as usize,
+                top: item["line"].as_u64().unwrap_or(0) as usize,
+                x: item["x"].as_u64().unwrap_or(0) as usize,
+                selection: 0,
+            };
+            if self.active().disk.pending.is_some() {
+                self.tabs[self.index].disk.pending = Some(view);
+            } else {
+                view.apply(ed);
+            }
+            self.tabs[self.index].pinned = item["pinned"].as_bool().unwrap_or(false);
             self.tabs[self.index].preview = item["preview"].as_bool().unwrap_or(false);
         }
         if !self.tabs.is_empty() {
             self.switch(restored_index);
+        }
+        if let Some(folder) = self.folder.clone() {
+            self.side = data["side"].as_bool().unwrap_or(true);
+            if self.side && self.browse(folder).is_err() {
+                self.side = false;
+            }
         }
         if missing > 0 {
             self.notice = format!("{missing} files could not be restored");
@@ -244,6 +289,8 @@ impl App {
             lang,
             number: self.serial,
             preview: false,
+            pinned: false,
+            disk: Default::default(),
         };
         if let Err(e) = tab
             .apply(&self.store.prefs)
@@ -263,7 +310,11 @@ impl App {
     }
     pub fn open(&mut self, p: &Path, remember: bool) -> Res<()> {
         let p = std::path::absolute(p).map_err(|e| e.to_string())?;
-        if p.is_dir() {
+        let network = !self.bench && files::remote(&p);
+        if !network && p.is_dir() {
+            if !remember {
+                return Err("The document path is now a folder.".into());
+            }
             return self.browse(p);
         }
         if let Some(i) = self
@@ -275,13 +326,24 @@ impl App {
             return Ok(());
         }
         let start = Instant::now();
-        let (text, enc, hash) = files::read(&p)?;
+        let (text, enc, hash) = if network {
+            (String::new(), files::UTF8, String::new())
+        } else {
+            files::read(&p)?
+        };
         let reuse = remember
             && self.tabs.len() == 1
             && self.active().path.is_none()
+            && !self.active().pinned
             && !self.active().dirty()
             && self.ed().query(SCI_GETLENGTH) == 0;
         self.add(Some(p.clone()), &text, enc, hash, false)?;
+        if network {
+            let tab = &mut self.tabs[self.index];
+            tab.ed.send(SCI_SETREADONLY, 1, 0);
+            tab.disk.pending = Some(disk::View::default());
+            tab.check_disk(false);
+        }
         if reuse {
             let old = self.tabs.remove(0);
             self.index = 0;
@@ -320,6 +382,7 @@ impl App {
         self.preview_later();
     }
     pub fn save(&mut self, save_as: bool) -> Res<bool> {
+        self.active().ready_to_save()?;
         let original = self.active().path.clone();
         let path = if original.is_none() || save_as {
             let Some(p) = dialogs::file(self.w, true, original.as_deref())?
@@ -348,8 +411,17 @@ impl App {
             String::new()
         };
         let data = files::encode(&self.ed().text()?, &self.active().encoding)?;
-        files::atomic(&path, &data, Some(&expected), None)?;
+        if files::remote(&path) {
+            self.persist()?;
+        }
+        if let Err(e) = files::atomic(&path, &data, Some(&expected), None) {
+            self.persist()?;
+            return Err(format!(
+                "{e}\n\nYour local draft is preserved. Use Save As to choose another location."
+            ));
+        }
         let tab = &mut self.tabs[self.index];
+        tab.disk = Default::default();
         tab.hash = files::digest(&data);
         tab.path = Some(path.clone());
         tab.forced = false;
@@ -366,6 +438,9 @@ impl App {
         Ok(true)
     }
     pub fn close_tab(&mut self) -> Res<()> {
+        if self.active().disk.saving.is_some() {
+            return Err("Wait for this network save before closing the tab.".into());
+        }
         if self.active().dirty() {
             match dialog(
                 self.w,
@@ -396,6 +471,9 @@ impl App {
         self.persist()
     }
     pub fn exit(&mut self) -> Res<bool> {
+        if self.writing() {
+            return Err("Wait for network saves to finish before exiting.".into());
+        }
         if self.tabs.iter().any(Tab::dirty) {
             match dialog(
                 self.w,
@@ -415,6 +493,9 @@ impl App {
         Ok(true)
     }
     pub fn save_all(&mut self) -> Res<bool> {
+        if self.writing() {
+            return Err("A network save is still in progress.".into());
+        }
         let active = self.index;
         for i in 0..self.tabs.len() {
             if self.tabs[i].dirty() {

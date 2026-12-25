@@ -90,7 +90,7 @@ struct Matches {
     next: isize,
     length: isize,
     lines: isize,
-    viewport: Option<(isize, isize, isize, i32)>,
+    viewport: Option<(isize, isize, isize, i32, isize)>,
 }
 
 impl Matches {
@@ -151,7 +151,14 @@ impl Matches {
         unsafe {
             GetClientRect(ed.hwnd, &mut bounds);
         }
-        let view = (first, rows, ed.query(SCI_GETXOFFSET), bounds.right);
+        let last_visible = ed.send(SCI_DOCLINEFROMVISIBLE, (first + rows - 1) as usize, 0);
+        let view = (
+            first,
+            rows,
+            ed.query(SCI_GETXOFFSET),
+            bounds.right,
+            last_visible,
+        );
         if self.viewport == Some(view) {
             return;
         }
@@ -159,7 +166,11 @@ impl Matches {
         ed.send(SCI_SETINDICATORCURRENT, INDICATOR, 0);
         ed.send(SCI_INDICATORCLEARRANGE, 0, ed.query(SCI_GETLENGTH));
         let Some(q) = &self.query else { return };
-        for line in first..(first + rows).min(self.lines) {
+        for display in first..(first + rows).min(self.lines) {
+            let line = ed.send(SCI_DOCLINEFROMVISIBLE, display as usize, 0);
+            if line < 0 || line >= self.lines {
+                break;
+            }
             let mut pos = ed.send(SCI_POSITIONFROMLINE, line as usize, 0);
             let mut end = if line + 1 == self.lines {
                 self.length
@@ -168,7 +179,7 @@ impl Matches {
             };
             // Avoid decorating millions of matches on one long, unwrapped line.
             if end - pos > 8192 {
-                let y = (line - first) * ed.query(SCI_TEXTHEIGHT);
+                let y = (display - first) * ed.query(SCI_TEXTHEIGHT);
                 let left = ed.send(SCI_POSITIONFROMPOINT, 0, y);
                 let right = ed.send(SCI_POSITIONFROMPOINT, bounds.right.max(0) as usize, y);
                 pos = pos.max(left - q.len());
@@ -356,8 +367,11 @@ pub fn point(w: HWND, ed: Editor, p: POINT, jump: bool) -> bool {
         return false;
     };
     if jump {
+        ed.send(SCI_ENSUREVISIBLE, hit.line as usize, 0);
         ed.send(SCI_SETSEL, hit.pos as usize, hit.pos + len);
-        let top = (hit.line - ed.query(SCI_LINESONSCREEN) / 2).max(0);
+        let top = (ed.send(SCI_VISIBLEFROMDOCLINE, hit.line as usize, 0)
+            - ed.query(SCI_LINESONSCREEN) / 2)
+            .max(0);
         ed.send(SCI_SETFIRSTVISIBLELINE, top as usize, 0);
         unsafe {
             SetFocus(ed.hwnd);

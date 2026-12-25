@@ -86,6 +86,7 @@ impl Editor {
         self.send(SCI_STYLESETFORE, 32, fg);
         self.send(SCI_STYLESETBACK, 32, bg);
         self.send(SCI_STYLECLEARALL, 0, 0);
+        self.code_styles(lang, dark, gutter, dim);
         self.send(SCI_STYLESETBACK, 33, gutter);
         self.send(SCI_STYLESETFORE, 33, dim);
         self.send(SCI_SETCARETFORE, fg as usize, 0);
@@ -168,6 +169,11 @@ impl Editor {
         String::from_utf8(buf).map_err(|_| "Invalid UTF-8 in document".into())
     }
     pub fn select(self, start: usize, end: usize) {
+        self.send(
+            SCI_ENSUREVISIBLE,
+            self.send(SCI_LINEFROMPOSITION, start, 0) as usize,
+            0,
+        );
         self.send(SCI_SETSEL, start, end as isize);
         self.query(SCI_SCROLLCARET);
     }

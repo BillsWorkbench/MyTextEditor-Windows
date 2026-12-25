@@ -116,6 +116,8 @@ pub fn menus(w: HWND) {
         group(file, "Open &recent", &[]);
         for (id, s) in [
             (0, ""),
+            (REVERT, "Reload from disk\tCtrl+Shift+R"),
+            (PIN, "Pin tab\tCtrl+Shift+P"),
             (SAVE, "&Save\tCtrl+S"),
             (SAVEAS, "Save &as…\tCtrl+Shift+S"),
             (SAVEALL, "Save a&ll\tCtrl+Alt+S"),
@@ -139,6 +141,7 @@ pub fn menus(w: HWND) {
                 (0, ""),
                 (MATCHES, "Select all matches\tCtrl+Shift+L"),
                 (ADDMATCH, "Add next match\tCtrl+D"),
+                (DUPLICATE, "Duplicate line\tCtrl+Shift+D"),
                 (COMMENT, "Toggle line comment\tCtrl+/"),
             ],
         );
@@ -146,6 +149,7 @@ pub fn menus(w: HWND) {
             menu,
             "&Search",
             &[
+                (GOTO, "Go to line...\tCtrl+G"),
                 (FIND, "Find…\tCtrl+F"),
                 (SHOWREPLACE, "Replace…\tCtrl+H"),
                 (NEXT, "Find next\tF3"),
@@ -162,6 +166,10 @@ pub fn menus(w: HWND) {
                 (SIDEBAR, "Folder browser\tCtrl+B"),
                 (FOLLOW, "Browse active file’s folder"),
                 (PREVIEW, "Live preview\tCtrl+Shift+V"),
+                (0, ""),
+                (FOLD, "Toggle fold\tCtrl+Shift+["),
+                (FOLDALL, "Fold all"),
+                (EXPANDALL, "Expand all\tCtrl+Shift+]"),
                 (0, ""),
                 (NEXTTAB, "Next tab\tCtrl+Tab"),
                 (PREVTAB, "Previous tab\tCtrl+Shift+Tab"),
@@ -190,9 +198,11 @@ pub fn menus(w: HWND) {
                 (CURRENT, "Highlight current line"),
                 (SPACES, "Show whitespace"),
                 (0, ""),
+                (AUTOINDENT, "Automatic indentation"),
                 (INDENT, "Two-space indentation (off = four)"),
                 (TABS, "Indent with tabs"),
                 (0, ""),
+                (EXPLORER, "Open with MyTextEditor in File Explorer"),
                 (RESTORE, "Restore tabs on launch"),
                 (UPDATES, "Automatic updates"),
                 (CHECK, "Check for updates…"),
@@ -228,6 +238,9 @@ pub fn sync(app: &App) {
             CheckMenuItem(m, id as u32, if val { MF_CHECKED } else { MF_UNCHECKED });
         };
         for (id, val) in [
+            (EXPLORER, explorer::enabled()),
+            (PIN, app.active().pinned),
+            (AUTOINDENT, prefs.autoindent),
             (THEME, prefs.dark),
             (CURRENT, prefs.current),
             (SPACES, prefs.spaces),

@@ -60,6 +60,7 @@ fn font(w: HWND, name: &str, size: i32, weight: i32) -> HFONT {
     }
 }
 pub struct Controls {
+    pub line: HWND,
     pub find: HWND,
     pub repl: HWND,
     pub list: HWND,
@@ -204,6 +205,7 @@ impl Controls {
             )?;
             SendMessageW(list, LB_SETITEMHEIGHT, 0, px(w, 20) as isize);
             let results = child("LISTBOX", liststyle, RESULTS)?;
+            let line = child("EDIT", (ES_NUMBER | ES_AUTOHSCROLL) as u32, 187)?;
             let find = child("EDIT", ES_AUTOHSCROLL as u32, INPUT)?;
             let repl = child("EDIT", ES_AUTOHSCROLL as u32, OUTPUT)?;
             for (h, s) in [(find, "Find"), (repl, "Replace with")] {
@@ -211,6 +213,7 @@ impl Controls {
                 SendMessageW(h, EM_SETLIMITTEXT, 8192, 0);
             }
             Ok(Self {
+                line,
                 find,
                 repl,
                 list,
@@ -229,18 +232,9 @@ impl Controls {
             })
         }
     }
-    pub fn folder_items(&mut self, entries: &[PathBuf], tabs: &[Tab]) {
+    pub fn folder_items(&mut self, labels: Vec<String>, entries: &[PathBuf], tabs: &[Tab]) {
         self.dirty_paths.clear();
-        list_items(
-            self.list,
-            entries.iter().map(|p| {
-                format!(
-                    "  {}  {}",
-                    if p.is_dir() { ">" } else { " " },
-                    files::name(p)
-                )
-            }),
-        );
+        list_items(self.list, labels.into_iter());
         self.sync_modified(entries, tabs);
     }
     pub fn sync_modified(&mut self, entries: &[PathBuf], tabs: &[Tab]) {
@@ -286,7 +280,7 @@ impl Controls {
         unsafe {
             let val = dark() as i32;
             DwmSetWindowAttribute(w, 20, (&val as *const i32).cast(), 4);
-            for h in [self.list, self.results, self.find, self.repl] {
+            for h in [self.list, self.results, self.find, self.repl, self.line] {
                 InvalidateRect(h, null(), 1);
             }
         }
@@ -323,7 +317,7 @@ impl App {
         let side = if self.side { p(226).min(w / 3) } else { 0 };
         let rows = match self.mode {
             0 => 0,
-            1 | 3 => 1,
+            1 | 3 | 5 => 1,
             _ => 2,
         };
         let top = p(40 + rows * 36);
@@ -351,7 +345,16 @@ impl App {
             has_results,
         );
         let field = (w - p(354)).max(p(70));
-        place(c.find, rect(p(62), p(49), field - p(46), p(21)), rows > 0);
+        place(
+            c.line,
+            rect(p(62), p(49), field - p(46), p(21)),
+            self.mode == 5,
+        );
+        place(
+            c.find,
+            rect(p(62), p(49), field - p(46), p(21)),
+            rows > 0 && self.mode != 5,
+        );
         place(c.repl, rect(p(62), p(85), field - p(46), p(21)), rows > 1);
         place(
             ed.hwnd,
@@ -426,10 +429,19 @@ impl App {
         let overflow = self.tabs.len() as i32 * p(115) > right - p(44);
         let maxw = right - p(if overflow { 82 } else { 44 });
         let capacity = (maxw / p(115)).max(1) as usize;
-        let start = (self.index + 1).saturating_sub(capacity);
+        // Reserve room for pinned tabs while keeping the active tab in view.
+        let keep = self
+            .tabs
+            .iter()
+            .take_while(|t| t.pinned)
+            .count()
+            .min(capacity.saturating_sub(1));
+        let start = keep + (self.index + 1).saturating_sub(capacity);
+        let visible = (0..keep).chain(start..self.tabs.len()).take(capacity);
         let tw = (maxw / (self.tabs.len().min(capacity) as i32)).min(p(204));
         let mut x = p(4);
-        for (i, t) in self.tabs.iter().enumerate().skip(start).take(capacity) {
+        for i in visible {
+            let t = &self.tabs[i];
             let selected = i == self.index;
             let r = rect(x, p(3), tw - p(2), row - p(3));
             if selected {
@@ -438,7 +450,20 @@ impl App {
             } else {
                 fill(dc, rect(x + tw - p(2), p(10), 1, row - p(20)), border);
             }
-            let label = format!("{}{}", if t.dirty() { "●  " } else { "" }, t.title());
+            if self.drag.is_some_and(|(from, to, _)| to == i && from != to) {
+                let edge = if self.drag.unwrap().0 < i {
+                    x + tw - p(4)
+                } else {
+                    x
+                };
+                fill(dc, rect(edge, p(4), p(3), row - p(6)), accent);
+            }
+            let label = format!(
+                "{}{}{}",
+                if t.pinned { "\u{25c6}  " } else { "" },
+                if t.dirty() { "●  " } else { "" },
+                t.title()
+            );
             button(
                 rect(x + tw - p(32), p(7), p(28), p(28)),
                 TAB_CLOSE + i,
@@ -479,7 +504,41 @@ impl App {
                 true,
             );
         }
-        if self.mode != 0 {
+        if self.mode == 5 {
+            let field = (w - p(354)).max(p(70));
+            fill(dc, rect(p(8), p(44), field + p(16), p(28)), page);
+            fill(dc, rect(p(8), p(71), field + p(16), p(1)), accent);
+            text(
+                dc,
+                rect(p(10), p(44), p(48), p(28)),
+                "Line",
+                dim,
+                c.regular,
+                true,
+            );
+            button(
+                rect(p(32) + field, p(44), p(70), p(28)),
+                GO,
+                "Go",
+                true,
+                false,
+            );
+            text(
+                dc,
+                rect(p(114) + field, p(44), p(176), p(28)),
+                &format!("1 to {}", self.tabs[self.index].ed.query(SCI_GETLINECOUNT)),
+                dim,
+                c.regular,
+                false,
+            );
+            button(
+                rect(w - p(38), p(44), p(32), p(28)),
+                HIDE,
+                "\u{e711}",
+                false,
+                true,
+            );
+        } else if self.mode != 0 {
             let field = (w - p(354)).max(p(70));
             let x = p(26) + field;
             let directory = self.mode >= 3;
@@ -647,7 +706,13 @@ impl App {
                 }
             }
         });
-        let left = if self.notice.is_empty() {
+        let left = if tab.disk.saving.is_some() {
+            "Saving to network...".into()
+        } else if tab.disk.offline {
+            "File unavailable. Retry with Ctrl+Shift+R".into()
+        } else if tab.disk.pending.is_some() {
+            "Opening network path...".into()
+        } else if self.notice.is_empty() {
             format!("Ln {line}, Col {col}     ·     {summary}")
         } else {
             self.notice.clone()

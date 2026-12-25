@@ -126,7 +126,32 @@ pub fn read(path: &Path) -> Res<(String, &'static str, String)> {
     let (text, enc) = decode(&bytes)?;
     Ok((text, enc, digest(&bytes)))
 }
+pub fn remote(p: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    match p.components().next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::UNC(..) | Prefix::VerbatimUNC(..) => true,
+            Prefix::Disk(d) | Prefix::VerbatimDisk(d) => {
+                let root = [d as u16, 58, 92, 0];
+                matches!(
+                    unsafe {
+                        windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(root.as_ptr())
+                    },
+                    1 | 4
+                )
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
 pub fn same(a: &Path, b: &Path) -> bool {
+    if a == b || key(a) == key(b) {
+        return true;
+    }
+    if remote(a) || remote(b) {
+        return false;
+    }
     let key = |p: &Path| {
         fs::canonicalize(p)
             .unwrap_or_else(|_| p.to_owned())
