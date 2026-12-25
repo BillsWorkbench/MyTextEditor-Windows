@@ -111,6 +111,7 @@ impl Editor {
         );
         ed.send(SCI_SETSELBACK, 1, 0xffe3be);
         ed.send(SCI_SETADDITIONALSELBACK, 0xffdbab, 0);
+        crate::occurrences::configure(ed);
         ed.send(SCI_SETMULTIPLESELECTION, 1, 0);
         ed.send(SCI_SETADDITIONALSELECTIONTYPING, 1, 0);
         ed.send(SCI_SETMULTIPASTE, 1, 0);
@@ -135,7 +136,7 @@ impl Editor {
         ed.resize_margin();
         Ok(ed)
     }
-    fn send(self, msg: u32, w: usize, l: isize) -> isize {
+    pub(crate) fn send(self, msg: u32, w: usize, l: isize) -> isize {
         unsafe { SendMessageW(self.hwnd, msg, w, l) }
     }
     pub fn query(self, msg: u32) -> isize {

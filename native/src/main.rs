@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 mod editor;
 mod messages;
+mod occurrences;
 mod render_check;
 use editor::{Document, Editor};
 use messages::*;
@@ -74,11 +75,12 @@ fn discard(w: HWND, ed: Editor) -> bool {
 fn status(s: State) {
     let lang = if s.python { "Python" } else { "Text" };
     let count = s.ed.query(SCI_GETSELECTIONS);
+    let summary = occurrences::label()
+        .unwrap_or_else(|| format!("{count} selection{}", if count == 1 { "" } else { "s" }));
     let msg = format!(
-        "   {lang}    |    {} lines    |    {} bytes    |    {count} selection{}    |    In-memory only · Saving disabled",
+        "   {lang}    |    {} lines    |    {} bytes    |    {summary}    |    In-memory only · Saving disabled",
         s.ed.query(SCI_GETLINECOUNT),
         s.ed.query(SCI_GETLENGTH),
-        if count == 1 { "" } else { "s" }
     );
     unsafe {
         SetWindowTextW(s.bar, wide(msg).as_ptr());
@@ -109,6 +111,7 @@ fn load(w: HWND, path: &Path) -> Result<(), String> {
         a.painted = None;
         a.ready = true;
     });
+    occurrences::schedule(w, true);
     status(state().unwrap());
     unsafe {
         InvalidateRect(s.ed.hwnd, null(), 0);
@@ -153,10 +156,42 @@ unsafe extern "system" fn window(w: HWND, msg: u32, wp: usize, lp: isize) -> isi
                         s.ed.hwnd,
                         0,
                         0,
-                        r.right,
+                        (r.right - occurrences::width(w)).max(0),
                         (r.bottom - b.bottom + b.top).max(0),
                         1,
                     );
+                    InvalidateRect(w, null(), 0);
+                    occurrences::schedule(w, false);
+                    return 0;
+                }
+                WM_PAINT => {
+                    occurrences::paint(w, s.ed);
+                    return 0;
+                }
+                WM_LBUTTONDOWN => {
+                    let p = POINT {
+                        x: lp as i16 as i32,
+                        y: (lp >> 16) as i16 as i32,
+                    };
+                    if occurrences::point(w, s.ed, p, true) {
+                        return 0;
+                    }
+                }
+                WM_SETCURSOR if wp == w as usize && lp as u16 == HTCLIENT as u16 => {
+                    let mut p: POINT = zeroed();
+                    if GetCursorPos(&mut p) != 0
+                        && ScreenToClient(w, &mut p) != 0
+                        && occurrences::point(w, s.ed, p, false)
+                    {
+                        SetCursor(LoadCursorW(null_mut(), IDC_HAND));
+                        return 1;
+                    }
+                }
+                occurrences::REFRESH | WM_TIMER
+                    if msg == occurrences::REFRESH || wp == occurrences::SCAN_TIMER =>
+                {
+                    occurrences::refresh(w, s.ed, msg == WM_TIMER);
+                    status(s);
                     return 0;
                 }
                 WM_SETFOCUS => {
@@ -183,8 +218,10 @@ unsafe extern "system" fn window(w: HWND, msg: u32, wp: usize, lp: isize) -> isi
                             if s.bench {
                                 PostMessageW(w, MEASURE, 0, 0);
                             }
+                        } else if hdr.code == SCN_MODIFIED {
+                            occurrences::schedule(w, true);
                         } else if hdr.code == SCN_UPDATEUI {
-                            status(s);
+                            occurrences::schedule(w, false);
                             s.ed.resize_margin();
                         }
                     }

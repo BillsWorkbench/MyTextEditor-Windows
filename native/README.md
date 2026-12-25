@@ -2,7 +2,15 @@
 
 A single-document, x64 Win32 benchmark. Use Ctrl+O or pass a filename.
 UTF-8 text only. Python uses Lexilla. Other extensions open as plain text.
-Use Ctrl+Shift+L with a word selected or the caret inside a word.
+Double-click a word to highlight case-sensitive whole-word matches in gold.
+The strip next to the scrollbar shows their positions throughout the file.
+Blue marks the current selection. Click a mark to jump to that match, or
+click again to cycle through matches sharing a mark. Click in the text to
+clear highlights. A single-line selection of up to 4096 UTF-8 bytes also
+shows matches. The status bar counts matches as the scan progresses.
+
+Use Ctrl+Shift+L with a word selected or the caret inside a word to edit all
+matches together. Ordinary highlighting keeps just one editable selection.
 Ctrl+Z undoes edits. Closing or opening another file prompts before discarding
 changes. Copy edits elsewhere to preserve them. This build cannot save files.
 
