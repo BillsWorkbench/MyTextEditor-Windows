@@ -64,7 +64,8 @@ pub const TAB: usize = 1000;
 pub const TAB_CLOSE: usize = 32000;
 
 impl App {
-    pub fn update_title(&mut self) {
+    pub fn update_indicators(&mut self) {
+        self.ui.sync_modified(&self.entries, &self.tabs);
         let tab = self.active();
         let title = format!(
             "{}{} — MyTextEditor",
@@ -105,6 +106,7 @@ impl App {
         )
     }
     pub fn browse(&mut self, path: PathBuf) -> Res<()> {
+        let path = std::path::absolute(path).map_err(|e| e.to_string())?;
         let mut entries = std::fs::read_dir(&path)
             .map_err(|e| e.to_string())?
             .flatten()
@@ -121,16 +123,7 @@ impl App {
         }
         entries.sort();
         self.entries = entries.into_iter().map(|(_, _, p)| p).collect();
-        chrome::list_items(
-            self.ui.list,
-            self.entries.iter().map(|p| {
-                format!(
-                    "  {}  {}",
-                    if p.is_dir() { "›" } else { " " },
-                    files::name(p)
-                )
-            }),
-        );
+        self.ui.folder_items(&self.entries, &self.tabs);
         self.side = true;
         self.folder = Some(path);
         self.layout();
@@ -523,7 +516,7 @@ impl App {
             }
             _ => {}
         }
-        self.update_title();
+        self.update_indicators();
         self.snapshot_later();
         unsafe {
             InvalidateRect(self.w, null(), 0);

@@ -316,7 +316,7 @@ impl App {
             SetFocus(ed.hwnd);
         }
         occurrences::schedule(self.w, true);
-        self.update_title();
+        self.update_indicators();
         self.preview_later();
     }
     pub fn save(&mut self, save_as: bool) -> Res<bool> {
@@ -360,7 +360,7 @@ impl App {
             tab.apply(&self.store.prefs)?;
         }
         self.remember(&path);
-        self.update_title();
+        self.update_indicators();
         self.notice = "Saved".into();
         self.persist()?;
         Ok(true)

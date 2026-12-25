@@ -19,7 +19,7 @@ Double-click a word to see all its case-sensitive whole-word matches in gold. Th
 | Find, replace | Ctrl+F, Ctrl+H |
 | Next or previous match | F3, Shift+F3 |
 
-A dot marks unsaved changes. The File menu remembers up to twelve recent files. Find and replace use literal text with case and whole-word options. Tab moves between the two fields. Escape closes the search bar.
+A dot marks unsaved changes on each tab. The folder browser shows unsaved files in bold until you save them or undo back to the saved version. The File menu remembers up to twelve recent files. Find and replace use literal text with case and whole-word options. Tab moves between the two fields. Escape closes the search bar.
 
 **Format** can convert line endings and encodings. The editor detects UTF-8 with or without a BOM and BOM-marked UTF-16 and UTF-32 in both byte orders. Other input falls back to Windows-1252 when it round-trips. Unsupported control characters and lossy Windows-1252 conversions are rejected. Mixed line endings are preserved until explicitly converted. Saves use a temporary file in the same directory and check for external changes before replacing an existing document.
 

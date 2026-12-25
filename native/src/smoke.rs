@@ -26,10 +26,43 @@ fn native_workspace_roundtrip() {
             let store = Store::new(dir.clone(), false).unwrap();
             App::new(w, store, false, Instant::now()).unwrap()
         };
+        let other = dir.join("other");
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(other.join("example.md"), "Other file").unwrap();
+        let row_font = |app: &App| {
+            let row = app
+                .entries
+                .iter()
+                .position(|p| p.ends_with("example.md"))
+                .unwrap();
+            let font = SendMessageW(app.ui.list, LB_GETITEMDATA, row, 0);
+            assert_ne!(font, LB_ERR as isize);
+            if font == 0 {
+                return 400;
+            }
+            let mut info: LOGFONTW = zeroed();
+            assert_ne!(
+                GetObjectW(
+                    font as HFONT,
+                    size_of::<LOGFONTW>() as i32,
+                    (&mut info as *mut LOGFONTW).cast()
+                ),
+                0
+            );
+            info.lfWeight
+        };
         let mut a = new();
         a.blank().unwrap();
         a.open(&file, true).unwrap();
         assert_eq!(a.tabs.len(), 1);
+        a.browse(dir.clone()).unwrap();
+        assert_eq!(row_font(&a), 400);
+        // Ordinary typing is coalesced into EDITED, independent of menu commands.
+        a.ed().replace(0, 0, "Edit");
+        a.handle(EDITED, 0, 0).unwrap();
+        assert_eq!(row_font(&a), 700);
+        a.command(UNDO).unwrap();
+        assert_eq!(row_font(&a), 400);
         a.ed().select(2, 7);
         a.command(ADDMATCH).unwrap();
         assert_eq!(a.ed().query(SCI_GETSELECTIONS), 2);
@@ -45,13 +78,21 @@ fn native_workspace_roundtrip() {
         assert_eq!(a.ed().text().unwrap(), "# Beta\r\nBeta example\r\n");
         assert!(a.active().dirty());
         a.command(NEW).unwrap();
+        assert_eq!(row_font(&a), 700);
+        a.browse(other).unwrap();
+        assert_eq!(row_font(&a), 400);
+        a.browse(dir.clone()).unwrap();
+        assert_eq!(row_font(&a), 700);
         a.command(EOL + 2).unwrap();
         a.ed().replace(0, 0, "private draft");
         a.command(PREVTAB).unwrap();
         a.command(UNDO).unwrap();
         assert!(!a.active().dirty());
+        assert_eq!(row_font(&a), 400);
         a.command(REDO).unwrap();
+        assert_eq!(row_font(&a), 700);
         a.command(SAVE).unwrap();
+        assert_eq!(row_font(&a), 400);
         assert_eq!(
             std::fs::read(&file).unwrap(),
             b"\xef\xbb\xbf# Beta\r\nBeta example\r\n"

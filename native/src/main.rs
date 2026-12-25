@@ -337,7 +337,7 @@ impl App {
                     self.notice.clear();
                     self.preview_later();
                     self.snapshot_later();
-                    self.update_title();
+                    self.update_indicators();
                     InvalidateRect(w, null(), 0);
                 }
                 WM_NOTIFY if lp != 0 => {
@@ -403,6 +403,19 @@ unsafe extern "system" fn window(w: HWND, msg: u32, wp: usize, lp: isize) -> isi
             return 0;
         }
         // MoveWindow can synchronously repaint controls while layout holds APP.
+        if wp == LIST && lp != 0 {
+            match msg {
+                WM_MEASUREITEM => {
+                    (*(lp as *mut MEASUREITEMSTRUCT)).itemHeight = px(w, 20) as u32;
+                    return 1;
+                }
+                WM_DRAWITEM => {
+                    chrome::draw_folder_item(&*(lp as *const DRAWITEMSTRUCT));
+                    return 1;
+                }
+                _ => {}
+            }
+        }
         if matches!(msg, WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX) {
             let dc = wp as HDC;
             let colors = chrome::palette();

@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::HashSet;
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 pub fn px(w: HWND, n: i32) -> i32 {
     unsafe { (n * GetDpiForWindow(w) as i32 + 48) / 96 }
@@ -65,6 +66,8 @@ pub struct Controls {
     pub results: HWND,
     regular: HFONT,
     bold: HFONT,
+    modified: HFONT,
+    dirty_paths: HashSet<String>,
     icons: HFONT,
     pub zones: Vec<(RECT, usize)>,
     width: i32,
@@ -100,6 +103,53 @@ pub fn list_items(w: HWND, items: impl Iterator<Item = String>) {
         SendMessageW(w, LB_SETHORIZONTALEXTENT, extent, 0);
         SendMessageW(w, WM_SETREDRAW, 1, 0);
         InvalidateRect(w, null(), 1);
+    }
+}
+// Native list boxes can request a repaint during layout, while APP is borrowed.
+// The list owns its labels and each modified row carries its font handle.
+pub fn draw_folder_item(item: &DRAWITEMSTRUCT) {
+    unsafe {
+        let dc = item.hDC;
+        let [_, page, ink, ..] = palette();
+        let (bg, fg) = if item.itemState & ODS_SELECTED != 0 {
+            (
+                GetSysColor(COLOR_HIGHLIGHT),
+                GetSysColor(COLOR_HIGHLIGHTTEXT),
+            )
+        } else {
+            (page, ink)
+        };
+        let saved = SaveDC(dc);
+        fill(dc, item.rcItem, bg);
+        if item.itemID != u32::MAX {
+            let row = item.itemID as usize;
+            let list = item.hwndItem;
+            let len = SendMessageW(list, LB_GETTEXTLEN, row, 0);
+            if len >= 0 {
+                let mut label = vec![0u16; len as usize + 1];
+                SendMessageW(list, LB_GETTEXT, row, label.as_mut_ptr() as isize);
+                let face = if item.itemData != 0 {
+                    item.itemData as HFONT
+                } else {
+                    SendMessageW(list, WM_GETFONT, 0, 0) as HFONT
+                };
+                SelectObject(dc, face);
+                SetTextColor(dc, fg);
+                SetBkMode(dc, TRANSPARENT as i32);
+                let mut bounds = item.rcItem;
+                DrawTextW(
+                    dc,
+                    label.as_mut_ptr(),
+                    -1,
+                    &mut bounds,
+                    DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+                );
+            }
+        }
+        if item.itemState & (ODS_FOCUS | ODS_NOFOCUSRECT) == ODS_FOCUS {
+            DrawFocusRect(dc, &item.rcItem);
+        }
+        RestoreDC(dc, saved);
     }
 }
 pub fn place(w: HWND, r: RECT, show: bool) {
@@ -147,7 +197,12 @@ impl Controls {
                 Ok(h)
             };
             let liststyle = WS_VSCROLL | WS_HSCROLL | (LBS_NOTIFY | LBS_NOINTEGRALHEIGHT) as u32;
-            let list = child("LISTBOX", liststyle, LIST)?;
+            let list = child(
+                "LISTBOX",
+                liststyle | (LBS_OWNERDRAWFIXED | LBS_HASSTRINGS) as u32,
+                LIST,
+            )?;
+            SendMessageW(list, LB_SETITEMHEIGHT, 0, px(w, 20) as isize);
             let results = child("LISTBOX", liststyle, RESULTS)?;
             let find = child("EDIT", ES_AUTOHSCROLL as u32, INPUT)?;
             let repl = child("EDIT", ES_AUTOHSCROLL as u32, OUTPUT)?;
@@ -162,6 +217,8 @@ impl Controls {
                 results,
                 regular,
                 bold,
+                modified: font(w, "Segoe UI", 14, 700),
+                dirty_paths: HashSet::new(),
                 icons,
                 zones: vec![],
                 width: 0,
@@ -171,6 +228,59 @@ impl Controls {
                 bottom: 0,
             })
         }
+    }
+    pub fn folder_items(&mut self, entries: &[PathBuf], tabs: &[Tab]) {
+        self.dirty_paths.clear();
+        list_items(
+            self.list,
+            entries.iter().map(|p| {
+                format!(
+                    "  {}  {}",
+                    if p.is_dir() { ">" } else { " " },
+                    files::name(p)
+                )
+            }),
+        );
+        self.sync_modified(entries, tabs);
+    }
+    pub fn sync_modified(&mut self, entries: &[PathBuf], tabs: &[Tab]) {
+        if entries.is_empty() {
+            return;
+        }
+        let dirty: HashSet<_> = tabs
+            .iter()
+            .filter(|t| t.dirty())
+            .filter_map(|t| t.path.as_deref().map(files::key))
+            .collect();
+        if dirty == self.dirty_paths {
+            return;
+        }
+        // Keep selection and scroll position intact. Never re-read the directory on edits.
+        for (index, path) in entries.iter().enumerate() {
+            let key = files::key(path);
+            let modified = dirty.contains(&key);
+            if modified != self.dirty_paths.contains(&key) {
+                unsafe {
+                    SendMessageW(
+                        self.list,
+                        LB_SETITEMDATA,
+                        index,
+                        if modified { self.modified as isize } else { 0 },
+                    );
+                    let mut row: RECT = zeroed();
+                    if SendMessageW(
+                        self.list,
+                        LB_GETITEMRECT,
+                        index,
+                        (&mut row as *mut RECT) as isize,
+                    ) != LB_ERR as isize
+                    {
+                        InvalidateRect(self.list, &row, 0);
+                    }
+                }
+            }
+        }
+        self.dirty_paths = dirty;
     }
     pub fn theme(&mut self, w: HWND) {
         unsafe {
@@ -191,7 +301,7 @@ impl Controls {
 impl Drop for Controls {
     fn drop(&mut self) {
         unsafe {
-            for h in [self.regular, self.bold, self.icons] {
+            for h in [self.regular, self.bold, self.modified, self.icons] {
                 DeleteObject(h);
             }
         }
