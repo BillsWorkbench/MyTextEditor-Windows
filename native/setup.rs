@@ -1,8 +1,13 @@
 //! Standalone, per-user installer built by package.ps1.
 #![windows_subsystem = "windows"]
 use std::{
-    env, fs, io,
-    os::windows::process::CommandExt,
+    env,
+    ffi::OsString,
+    fs, io,
+    os::windows::{
+        ffi::{OsStrExt, OsStringExt},
+        process::CommandExt,
+    },
     path::{Path, PathBuf},
     process::Command,
 };
@@ -78,7 +83,30 @@ fn extract(root: &Path) -> io::Result<PathBuf> {
     result?;
     Ok(dest)
 }
+// WScript expands 8.3 directory aliases when reading a shortcut back.
+// Use the same long name when creating it and checking its destination.
+fn shortcut_directory(dir: &Path) -> io::Result<PathBuf> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetLongPathNameW(path: *const u16, output: *mut u16, capacity: u32) -> u32;
+    }
+    let path: Vec<_> = dir.as_os_str().encode_wide().chain([0]).collect();
+    let mut buffer = vec![0u16; 260];
+    loop {
+        // The input is NUL-terminated and the capacity is in UTF-16 code units.
+        let len =
+            unsafe { GetLongPathNameW(path.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32) };
+        if len == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if (len as usize) < buffer.len() {
+            return Ok(OsString::from_wide(&buffer[..len as usize]).into());
+        }
+        buffer.resize(len as usize, 0);
+    }
+}
 fn shortcut(dest: &Path, verify: bool) -> io::Result<()> {
+    let dest = shortcut_directory(dest)?;
     // Pass paths as data, including usernames with quotes or special characters.
     let script = r#"
         $ErrorActionPreference='Stop'

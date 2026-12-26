@@ -39,10 +39,17 @@ jobs:
         run: python test_standalone.py
       - name: Verify installer and upgrade in a disposable profile
         run: |
-          $diagnostic = Join-Path $env:RUNNER_TEMP 'editor-setup-stderr.txt'
-          $process = Start-Process -FilePath '.\target\dist\MyTextEditor-Setup-x64.exe' -ArgumentList '--verify' -WindowStyle Hidden -Wait -PassThru -RedirectStandardError $diagnostic
-          Get-Content -LiteralPath $diagnostic
-          if ($process.ExitCode -ne 0) { throw "Setup verification failed ($($process.ExitCode))" }
+          # The runner profile may use an 8.3 path. Also exercise a long path with spaces.
+          $longPath = Join-Path $env:RUNNER_TEMP 'Editor Setup Verification'
+          New-Item -ItemType Directory -Path $longPath | Out-Null
+          foreach ($root in @($env:TMP, $longPath)) {
+            $env:TEMP = $env:TMP = $root
+            $diagnostic = Join-Path $root 'editor-setup-stderr.txt'
+            $process = Start-Process -FilePath '.\target\dist\MyTextEditor-Setup-x64.exe' -ArgumentList '--verify' -WindowStyle Hidden -Wait -PassThru -RedirectStandardError $diagnostic
+            Get-Content -LiteralPath $diagnostic
+            if ($process.ExitCode -ne 0) { throw "Setup verification failed ($($process.ExitCode)) in $root" }
+            Write-Host "Setup verified in $root"
+          }
       - name: Check startup, rendering, scrolling and 50 tabs
         if: ${{ !cancelled() && steps.standalone.outcome == 'success' }}
         run: |
